@@ -337,6 +337,10 @@ function startNativeServer({ executablePath, arguments: serverArguments, name, e
     });
 
     attachProcessLogging(childProcess, name);
+    childProcess.on('error', error => {
+        childProcess.spawnError = error;
+        console.error(`[${name}] Failed to start:`, error.message);
+    });
     return childProcess;
 }
 
@@ -344,6 +348,9 @@ async function waitForServer(url, childProcess, timeoutMs) {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < timeoutMs) {
+        if (childProcess.spawnError) {
+            throw new Error(`Native server failed to start: ${childProcess.spawnError.message}`);
+        }
         if (childProcess.exitCode !== null) {
             throw new Error(`Native server exited with code ${childProcess.exitCode}`);
         }

@@ -14,7 +14,21 @@ function getLocalAi() {
     return _localai;
 }
 
-// Provider mode: 'byok', 'cloud', or 'local'
+let _codex = null;
+function getCodexAi() {
+    if (!_codex) _codex = require('./codex');
+    return _codex;
+}
+
+const ALLOWED_WHISPER_MODELS = new Set(['tiny.en', 'base.en', 'small.en', 'Xenova/whisper-tiny', 'Xenova/whisper-base', 'Xenova/whisper-small']);
+
+let _openaiCompat = null;
+function getOpenAICompat() {
+    if (!_openaiCompat) _openaiCompat = require('./openaicompat');
+    return _openaiCompat;
+}
+
+// Provider mode: 'byok', 'cloud', 'local', 'codex', or 'compat'
 let currentProviderMode = 'byok';
 
 // Groq conversation history for context
@@ -1099,6 +1113,48 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         return cancelled;
     });
 
+    ipcMain.handle('codex:get-status', async () => getCodexAi().getCodexStatus());
+
+    ipcMain.handle('codex:connect', async () => getCodexAi().connectCodex());
+
+    ipcMain.handle('initialize-codex', async (event, whisperModel, profile, customPrompt) => {
+        if (
+            !ALLOWED_WHISPER_MODELS.has(whisperModel) ||
+            typeof profile !== 'string' ||
+            profile.length > 40 ||
+            typeof customPrompt !== 'string' ||
+            customPrompt.length > 50_000
+        ) {
+            return false;
+        }
+
+        currentProviderMode = 'codex';
+        const success = await getCodexAi().initializeCodexSession(whisperModel, profile, customPrompt);
+        if (!success) currentProviderMode = 'byok';
+        return success;
+    });
+
+    ipcMain.handle('initialize-openai-compat', async (event, baseUrl, model, whisperModel, profile, customPrompt) => {
+        const compat = getOpenAICompat();
+        if (
+            !compat.normalizeBaseUrl(baseUrl) ||
+            !compat.isValidModel(model) ||
+            !ALLOWED_WHISPER_MODELS.has(whisperModel) ||
+            typeof profile !== 'string' ||
+            profile.length > 40 ||
+            typeof customPrompt !== 'string' ||
+            customPrompt.length > 50_000
+        ) {
+            return false;
+        }
+
+        const apiKey = require('../storage').getOpenAICompatApiKey();
+        currentProviderMode = 'compat';
+        const success = await compat.initializeOpenAICompatSession({ baseUrl, apiKey, model }, whisperModel, profile, customPrompt);
+        if (!success) currentProviderMode = 'byok';
+        return success;
+    });
+
     ipcMain.handle('send-audio-content', async (event, { data, mimeType }) => {
         if (currentProviderMode === 'cloud') {
             try {
@@ -1110,7 +1166,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'local') {
+        if (currentProviderMode === 'local' || currentProviderMode === 'codex' || currentProviderMode === 'compat') {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
                 getLocalAi().processLocalAudio(pcmBuffer);
@@ -1145,7 +1201,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'local') {
+        if (currentProviderMode === 'local' || currentProviderMode === 'codex' || currentProviderMode === 'compat') {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
                 getLocalAi().processLocalAudio(pcmBuffer);
@@ -1197,6 +1253,14 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return result;
             }
 
+            if (currentProviderMode === 'codex') {
+                return await getCodexAi().sendCodexImage(data, prompt);
+            }
+
+            if (currentProviderMode === 'compat') {
+                return await getOpenAICompat().sendOpenAICompatImage(data, prompt);
+            }
+
             const result = hasGroqKey() ? await sendImageToGroq(data, prompt) : await sendImageToGeminiHttp(data, prompt);
             return result;
         } catch (error) {
@@ -1227,6 +1291,24 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return await getLocalAi().sendLocalText(text.trim());
             } catch (error) {
                 console.error('Error sending local text:', error);
+                return { success: false, error: error.message };
+            }
+        }
+
+        if (currentProviderMode === 'codex') {
+            try {
+                return await getCodexAi().sendCodexText(text.trim());
+            } catch (error) {
+                console.error('Error sending Codex text:', error);
+                return { success: false, error: error.message };
+            }
+        }
+
+        if (currentProviderMode === 'compat') {
+            try {
+                return await getOpenAICompat().sendOpenAICompatText(text.trim());
+            } catch (error) {
+                console.error('Error sending API provider text:', error);
                 return { success: false, error: error.message };
             }
         }
@@ -1294,6 +1376,18 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: true };
             }
 
+            if (currentProviderMode === 'codex') {
+                getCodexAi().closeCodexSession();
+                currentProviderMode = 'byok';
+                return { success: true };
+            }
+
+            if (currentProviderMode === 'compat') {
+                getOpenAICompat().closeOpenAICompatSession();
+                currentProviderMode = 'byok';
+                return { success: true };
+            }
+
             // Set flag to prevent reconnection attempts
             isUserClosing = true;
             sessionParams = null;
@@ -1353,6 +1447,7 @@ module.exports = {
     sendToRenderer,
     initializeNewSession,
     saveConversationTurn,
+    saveScreenAnalysis,
     getCurrentSessionData,
     killExistingSystemAudioDump,
     startMacOSAudioCapture,

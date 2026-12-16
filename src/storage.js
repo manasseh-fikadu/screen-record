@@ -18,6 +18,7 @@ const DEFAULT_CONFIG = {
 const DEFAULT_CREDENTIALS = {
     apiKey: '',
     groqApiKey: '',
+    openaiCompatApiKey: '',
 };
 
 const DEFAULT_PREFERENCES = {
@@ -34,6 +35,8 @@ const DEFAULT_PREFERENCES = {
     googleSearchEnabled: false,
     localLlmModel: 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M',
     whisperModel: 'tiny.en',
+    openaiCompatBaseUrl: 'https://api.morphllm.com/v1',
+    openaiCompatModel: 'morph-kimik3-fast',
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults
@@ -207,6 +210,14 @@ function getGroqApiKey() {
 
 function setGroqApiKey(groqApiKey) {
     return setCredentials({ groqApiKey });
+}
+
+function getOpenAICompatApiKey() {
+    return getCredentials().openaiCompatApiKey || '';
+}
+
+function setOpenAICompatApiKey(openaiCompatApiKey) {
+    return setCredentials({ openaiCompatApiKey });
 }
 
 // ============ PREFERENCES ============
@@ -513,6 +524,8 @@ module.exports = {
     setApiKey,
     getGroqApiKey,
     setGroqApiKey,
+    getOpenAICompatApiKey,
+    setOpenAICompatApiKey,
 
     // Preferences
     getPreferences,

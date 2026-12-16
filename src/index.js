@@ -41,6 +41,16 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
     stopMacOSAudioCapture();
     require('./utils/localai').closeLocalSession();
+    try {
+        require('./utils/codex').closeCodexSession();
+    } catch (error) {
+        console.warn('Could not close Codex session:', error.message);
+    }
+    try {
+        require('./utils/openaicompat').closeOpenAICompatSession();
+    } catch (error) {
+        console.warn('Could not close API provider session:', error.message);
+    }
 });
 
 app.on('activate', () => {
@@ -134,6 +144,27 @@ function setupStorageIpcHandlers() {
             return { success: true };
         } catch (error) {
             console.error('Error setting Groq API key:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('storage:has-openai-compat-api-key', async () => {
+        try {
+            return { success: true, data: Boolean(storage.getOpenAICompatApiKey()) };
+        } catch (error) {
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('storage:set-openai-compat-api-key', async (event, apiKey) => {
+        if (typeof apiKey !== 'string' || apiKey.length > 500) {
+            return { success: false, error: 'Invalid API key.' };
+        }
+        try {
+            storage.setOpenAICompatApiKey(apiKey.trim());
+            return { success: true };
+        } catch (error) {
+            console.error('Error setting API provider key:', error);
             return { success: false, error: error.message };
         }
     });

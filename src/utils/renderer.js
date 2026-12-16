@@ -56,6 +56,13 @@ const storage = {
     async setGroqApiKey(groqApiKey) {
         return ipcRenderer.invoke('storage:set-groq-api-key', groqApiKey);
     },
+    async hasOpenAICompatApiKey() {
+        const result = await ipcRenderer.invoke('storage:has-openai-compat-api-key');
+        return result.success ? result.data : false;
+    },
+    async setOpenAICompatApiKey(apiKey) {
+        return ipcRenderer.invoke('storage:set-openai-compat-api-key', apiKey);
+    },
 
     // Preferences
     async getPreferences() {
@@ -171,6 +178,42 @@ async function initializeLocal(profile = 'interview') {
 
 async function cancelLocalInitialization() {
     return ipcRenderer.invoke('cancel-local-initialization');
+}
+
+async function getCodexStatus() {
+    return ipcRenderer.invoke('codex:get-status');
+}
+
+async function connectCodex() {
+    return ipcRenderer.invoke('codex:connect');
+}
+
+async function initializeCodex(profile = 'interview') {
+    const prefs = await storage.getPreferences();
+    const whisperModel = prefs.whisperModel || 'tiny.en';
+    const customPrompt = prefs.customPrompt || '';
+    const success = await ipcRenderer.invoke('initialize-codex', whisperModel, profile, customPrompt);
+    if (success) {
+        cheatingDaddy.setStatus('GPT-5.6 Terra Live');
+        return true;
+    }
+    cheatingDaddy.setStatus('Codex connection required');
+    return false;
+}
+
+async function initializeOpenAICompat(profile = 'interview') {
+    const prefs = await storage.getPreferences();
+    const whisperModel = prefs.whisperModel || 'tiny.en';
+    const success = await ipcRenderer.invoke(
+        'initialize-openai-compat',
+        prefs.openaiCompatBaseUrl || '',
+        prefs.openaiCompatModel || '',
+        whisperModel,
+        profile,
+        prefs.customPrompt || ''
+    );
+    cheatingDaddy.setStatus(success ? `${prefs.openaiCompatModel} Live` : 'error');
+    return success;
 }
 
 async function initializeCloud(profile = 'interview') {
@@ -1089,6 +1132,10 @@ const cheatingDaddy = {
     initializeCloud,
     initializeLocal,
     cancelLocalInitialization,
+    initializeCodex,
+    initializeOpenAICompat,
+    getCodexStatus,
+    connectCodex,
     startCapture,
     stopCapture,
     sendTextMessage,

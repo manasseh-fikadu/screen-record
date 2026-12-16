@@ -23,6 +23,8 @@ let currentSystemPrompt = null;
 let isLocalActive = false;
 let initializationController = null;
 let llamaCacheSnapshot = new Set();
+let transcriptionResponseHandler = null;
+let activeProviderLabel = 'Local AI';
 
 let isSpeaking = false;
 let speechBuffers = [];
@@ -176,7 +178,11 @@ async function handleSpeechEnd(audioData) {
         }
 
         sendToRenderer('update-status', 'Generating response...');
-        await sendToLlama(transcription);
+        if (transcriptionResponseHandler) {
+            await transcriptionResponseHandler(transcription);
+        } else {
+            await sendToLlama(transcription);
+        }
     } catch (error) {
         console.error('[LocalAI] Transcription error:', error);
         sendToRenderer('update-status', 'Transcription error: ' + error.message);
@@ -477,6 +483,58 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
     }
 }
 
+async function initializeTranscriptionSession(whisperModel, profile, customPrompt, responseHandler, providerLabel = 'AI') {
+    if (typeof responseHandler !== 'function') {
+        throw new TypeError('A transcription response handler is required.');
+    }
+
+    sendToRenderer('session-initializing', true);
+
+    try {
+        closeLocalSession();
+        initializationController = new AbortController();
+        const signal = initializationController.signal;
+        const progress = label => update => {
+            sendToRenderer('update-status', formatDownloadStatus(label, update));
+            sendDownloadProgress(label, update);
+        };
+
+        sendDownloadProgress('Checking Whisper runner');
+        const whisperBinaryPath = await ensureNativeBinary('whisper', progress('Whisper runner'), signal);
+
+        let whisperModelPath;
+        sendToRenderer('whisper-downloading', true);
+        try {
+            sendDownloadProgress('Checking Whisper model');
+            whisperModelPath = await ensureWhisperModel(whisperModel, progress('Whisper model'), signal);
+        } finally {
+            sendToRenderer('whisper-downloading', false);
+        }
+
+        sendToRenderer('update-status', 'Starting Whisper...');
+        sendDownloadProgress('Starting Whisper');
+        await startWhisperServer(whisperBinaryPath, whisperModelPath);
+
+        transcriptionResponseHandler = responseHandler;
+        activeProviderLabel = providerLabel;
+        initializeNewSession(profile, customPrompt);
+        isLocalActive = true;
+        initializationController = null;
+        sendToRenderer('local-ai-download-progress', { active: false });
+        sendToRenderer('session-initializing', false);
+        sendToRenderer('update-status', `${activeProviderLabel} ready - Listening...`);
+        return true;
+    } catch (error) {
+        const wasCancelled = error.name === 'AbortError' || initializationController?.signal.aborted;
+        if (!wasCancelled) console.error(`[${providerLabel}] Transcription initialization error:`, error);
+        closeLocalSession();
+        sendToRenderer('local-ai-download-progress', { active: false });
+        sendToRenderer('session-initializing', false);
+        sendToRenderer('update-status', wasCancelled ? 'Whisper download cancelled' : `${providerLabel} error: ${error.message}`);
+        return false;
+    }
+}
+
 function processLocalAudio(monoChunk24k) {
     if (!isLocalActive) return;
 
@@ -504,6 +562,8 @@ function closeLocalSession() {
     resampleRemainder = Buffer.alloc(0);
     localConversationHistory = [];
     currentSystemPrompt = null;
+    transcriptionResponseHandler = null;
+    activeProviderLabel = 'Local AI';
 }
 
 async function cancelLocalInitialization() {
@@ -591,6 +651,7 @@ async function sendLocalImage(base64Data, prompt) {
 
 module.exports = {
     initializeLocalSession,
+    initializeTranscriptionSession,
     cancelLocalInitialization,
     processLocalAudio,
     closeLocalSession,

@@ -42,11 +42,6 @@ app.on('before-quit', () => {
     stopMacOSAudioCapture();
     require('./utils/localai').closeLocalSession();
     try {
-        require('./utils/codex').closeCodexSession();
-    } catch (error) {
-        console.warn('Could not close Codex session:', error.message);
-    }
-    try {
         require('./utils/openaicompat').closeOpenAICompatSession();
     } catch (error) {
         console.warn('Could not close API provider session:', error.message);

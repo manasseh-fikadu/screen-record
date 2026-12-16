@@ -14,12 +14,6 @@ function getLocalAi() {
     return _localai;
 }
 
-let _codex = null;
-function getCodexAi() {
-    if (!_codex) _codex = require('./codex');
-    return _codex;
-}
-
 const ALLOWED_WHISPER_MODELS = new Set(['tiny.en', 'base.en', 'small.en', 'Xenova/whisper-tiny', 'Xenova/whisper-base', 'Xenova/whisper-small']);
 
 let _openaiCompat = null;
@@ -28,8 +22,16 @@ function getOpenAICompat() {
     return _openaiCompat;
 }
 
-// Provider mode: 'byok', 'cloud', 'local', 'codex', or 'compat'
+// Provider mode: 'byok', 'cloud', 'local', 'subscription' (local Whisper plus the Claude or Codex CLI), or 'compat'
 let currentProviderMode = 'byok';
+
+function usesLocalPipeline() {
+    return currentProviderMode === 'local' || currentProviderMode === 'subscription';
+}
+
+function usesLocalWhisper() {
+    return usesLocalPipeline() || currentProviderMode === 'compat';
+}
 
 // Groq conversation history for context
 let groqConversationHistory = [];
@@ -991,7 +993,7 @@ async function startMacOSAudioCapture(geminiSessionRef) {
 
             if (currentProviderMode === 'cloud') {
                 sendCloudAudio(monoChunk);
-            } else if (currentProviderMode === 'local') {
+            } else if (usesLocalWhisper()) {
                 getLocalAi().processLocalAudio(monoChunk);
             } else {
                 const base64Data = monoChunk.toString('base64');
@@ -1162,33 +1164,34 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         return result;
     });
 
-    ipcMain.handle('cancel-local-initialization', async () => {
-        const cancelled = await getLocalAi().cancelLocalInitialization();
-        if (cancelled) {
-            currentProviderMode = 'byok';
-        }
-        return cancelled;
-    });
-
-    ipcMain.handle('codex:get-status', async () => getCodexAi().getCodexStatus());
-
-    ipcMain.handle('codex:connect', async () => getCodexAi().connectCodex());
-
-    ipcMain.handle('initialize-codex', async (event, whisperModel, profile, customPrompt) => {
+    ipcMain.handle('initialize-subscription', async (event, provider, model, whisperModel, profile, customPrompt) => {
         if (
+            typeof provider !== 'string' ||
+            typeof model !== 'string' ||
+            model.length > 100 ||
             !ALLOWED_WHISPER_MODELS.has(whisperModel) ||
             typeof profile !== 'string' ||
             profile.length > 40 ||
             typeof customPrompt !== 'string' ||
             customPrompt.length > 50_000
         ) {
-            return false;
+            return { success: false, error: 'Invalid session settings' };
         }
 
-        currentProviderMode = 'codex';
-        const success = await getCodexAi().initializeCodexSession(whisperModel, profile, customPrompt);
-        if (!success) currentProviderMode = 'byok';
-        return success;
+        currentProviderMode = 'subscription';
+        const result = await getLocalAi().initializeSubscriptionSession(provider, model, whisperModel, profile, customPrompt);
+        if (!result.success) {
+            currentProviderMode = 'byok';
+        }
+        return result;
+    });
+
+    ipcMain.handle('cancel-local-initialization', async () => {
+        const cancelled = await getLocalAi().cancelLocalInitialization();
+        if (cancelled) {
+            currentProviderMode = 'byok';
+        }
+        return cancelled;
     });
 
     ipcMain.handle('initialize-openai-compat', async (event, baseUrl, model, whisperModel, profile, customPrompt) => {
@@ -1223,7 +1226,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'local' || currentProviderMode === 'codex' || currentProviderMode === 'compat') {
+        if (usesLocalWhisper()) {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
                 getLocalAi().processLocalAudio(pcmBuffer);
@@ -1258,7 +1261,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: false, error: error.message };
             }
         }
-        if (currentProviderMode === 'local' || currentProviderMode === 'codex' || currentProviderMode === 'compat') {
+        if (usesLocalWhisper()) {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
                 getLocalAi().processLocalAudio(pcmBuffer);
@@ -1305,13 +1308,9 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: true, model: 'cloud' };
             }
 
-            if (currentProviderMode === 'local') {
+            if (usesLocalPipeline()) {
                 const result = await getLocalAi().sendLocalImage(data, prompt);
                 return result;
-            }
-
-            if (currentProviderMode === 'codex') {
-                return await getCodexAi().sendCodexImage(data, prompt);
             }
 
             if (currentProviderMode === 'compat') {
@@ -1342,21 +1341,12 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             }
         }
 
-        if (currentProviderMode === 'local') {
+        if (usesLocalPipeline()) {
             try {
                 console.log('Sending text to local Llama:', text);
                 return await getLocalAi().sendLocalText(text.trim());
             } catch (error) {
                 console.error('Error sending local text:', error);
-                return { success: false, error: error.message };
-            }
-        }
-
-        if (currentProviderMode === 'codex') {
-            try {
-                return await getCodexAi().sendCodexText(text.trim());
-            } catch (error) {
-                console.error('Error sending Codex text:', error);
                 return { success: false, error: error.message };
             }
         }
@@ -1430,16 +1420,10 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return { success: true };
             }
 
-            if (currentProviderMode === 'local') {
+            if (usesLocalPipeline()) {
                 getLocalAi().closeLocalSession();
                 currentProviderMode = 'byok';
                 closeTransportLog();
-                return { success: true };
-            }
-
-            if (currentProviderMode === 'codex') {
-                getCodexAi().closeCodexSession();
-                currentProviderMode = 'byok';
                 return { success: true };
             }
 

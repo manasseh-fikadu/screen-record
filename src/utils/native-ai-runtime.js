@@ -72,6 +72,10 @@ function getPlatformReleases() {
     return platformReleases;
 }
 
+function isNativeRuntimeSupported() {
+    return Boolean(BINARY_RELEASES[process.platform]?.[process.arch]);
+}
+
 function getBinariesDirectory() {
     return path.join(getConfigDir(), 'binaries');
 }
@@ -384,6 +388,7 @@ module.exports = {
     ensureWhisperModel,
     getAvailablePort,
     getModelsDirectory,
+    isNativeRuntimeSupported,
     startNativeServer,
     stopNativeServer,
     waitForServer,

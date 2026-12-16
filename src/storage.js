@@ -37,6 +37,8 @@ const DEFAULT_PREFERENCES = {
     whisperModel: 'tiny.en',
     openaiCompatBaseUrl: 'https://api.morphllm.com/v1',
     openaiCompatModel: 'morph-kimik3-fast',
+    subscriptionProvider: 'claude',
+    subscriptionModel: '',
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults

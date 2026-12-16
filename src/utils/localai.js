@@ -8,11 +8,17 @@ const {
     ensureWhisperModel,
     getAvailablePort,
     getModelsDirectory,
+    isNativeRuntimeSupported,
     startNativeServer,
     stopNativeServer,
     waitForServer,
 } = require('./native-ai-runtime');
+const { createSubscriptionResponder } = require('./subscription-ai');
 
+let responder = null;
+let responseQueue = Promise.resolve();
+let sessionGeneration = 0;
+let transcriptionResponseHandler = null;
 let llamaProcess = null;
 let llamaBaseUrl = null;
 let llamaModel = null;
@@ -23,8 +29,6 @@ let currentSystemPrompt = null;
 let isLocalActive = false;
 let initializationController = null;
 let llamaCacheSnapshot = new Set();
-let transcriptionResponseHandler = null;
-let activeProviderLabel = 'Local AI';
 
 let isSpeaking = false;
 let speechBuffers = [];
@@ -168,25 +172,29 @@ async function handleSpeechEnd(audioData) {
         return;
     }
 
+    let transcription;
     try {
-        const transcription = await transcribeAudio(audioData);
-
-        if (!transcription || transcription.length < 2) {
-            console.log('[LocalAI] Empty transcription, skipping');
-            sendToRenderer('update-status', 'Listening...');
-            return;
-        }
-
-        sendToRenderer('update-status', 'Generating response...');
-        if (transcriptionResponseHandler) {
-            await transcriptionResponseHandler(transcription);
-        } else {
-            await sendToLlama(transcription);
-        }
+        transcription = await transcribeAudio(audioData);
     } catch (error) {
         console.error('[LocalAI] Transcription error:', error);
-        sendToRenderer('update-status', 'Transcription error: ' + error.message);
+        if (isLocalActive) sendToRenderer('update-status', 'Transcription error: ' + error.message);
+        return;
     }
+
+    // Whisper labels non-speech as "[BLANK_AUDIO]", "(music)" and similar.
+    if (!transcription || transcription.length < 2 || /^[[(][^\])]*[\])]$/.test(transcription)) {
+        console.log('[LocalAI] Empty transcription, skipping');
+        if (isLocalActive) sendToRenderer('update-status', 'Listening...');
+        return;
+    }
+
+    if (transcriptionResponseHandler) {
+        sendToRenderer('update-status', 'Generating response...');
+        await Promise.resolve(transcriptionResponseHandler(transcription)).catch(error => console.error('[LocalAI] Response error:', error));
+        return;
+    }
+
+    await answer(transcription).catch(() => {});
 }
 
 async function readStreamingResponse(response, onText) {
@@ -244,38 +252,79 @@ async function requestLlama(messages, onText) {
     return readStreamingResponse(response, onText);
 }
 
-async function sendToLlama(transcription) {
-    localConversationHistory.push({
-        role: 'user',
-        content: transcription.trim(),
-    });
+function getProviderLabel() {
+    return responder ? responder.label : 'Local AI';
+}
 
+function generateResponse(text, imageBase64, onText) {
+    const earlierMessages = localConversationHistory.slice(0, -1);
+
+    if (responder) {
+        return responder.respond({ systemPrompt: currentSystemPrompt, history: earlierMessages, text, imageBase64, onText });
+    }
+
+    const userMessage = imageBase64
+        ? {
+              role: 'user',
+              content: [
+                  { type: 'text', text },
+                  { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
+              ],
+          }
+        : { role: 'user', content: text };
+    const messages = [{ role: 'system', content: currentSystemPrompt || 'You are a helpful assistant.' }, ...earlierMessages, userMessage];
+    return requestLlama(messages, onText);
+}
+
+// Answers run one at a time so two streamed responses never write into the same response slot.
+function answer(text, imageBase64 = null) {
+    const generation = sessionGeneration;
+    const run = responseQueue.then(() => answerNow(text.trim(), imageBase64, generation));
+    responseQueue = run.catch(() => {});
+    return run;
+}
+
+async function answerNow(text, imageBase64, generation) {
+    const isCurrent = () => isLocalActive && generation === sessionGeneration;
+    if (!isCurrent()) {
+        throw new Error('No active session');
+    }
+
+    localConversationHistory.push({ role: 'user', content: text });
     if (localConversationHistory.length > 20) {
         localConversationHistory = localConversationHistory.slice(-20);
     }
 
+    const label = getProviderLabel();
     try {
-        const messages = [{ role: 'system', content: currentSystemPrompt || 'You are a helpful assistant.' }, ...localConversationHistory];
+        sendToRenderer('update-status', imageBase64 ? 'Analyzing image...' : 'Generating response...');
 
         let isFirst = true;
-        const fullText = await requestLlama(messages, text => {
-            sendToRenderer(isFirst ? 'new-response' : 'update-response', text);
+        const fullText = await generateResponse(text, imageBase64, partial => {
+            if (!isCurrent()) return;
+            sendToRenderer(isFirst ? 'new-response' : 'update-response', partial);
             isFirst = false;
         });
 
-        if (fullText.trim()) {
-            localConversationHistory.push({
-                role: 'assistant',
-                content: fullText.trim(),
-            });
-            saveConversationTurn(transcription, fullText);
+        if (!isCurrent()) {
+            return fullText;
         }
 
-        console.log('[LocalAI] Llama response completed');
+        if (fullText.trim()) {
+            localConversationHistory.push({ role: 'assistant', content: fullText.trim() });
+            saveConversationTurn(text, fullText);
+        }
+
+        console.log(`[LocalAI] ${label} response completed`);
         sendToRenderer('update-status', 'Listening...');
+        return fullText;
     } catch (error) {
-        console.error('[LocalAI] Llama error:', error);
-        sendToRenderer('update-status', 'Local AI error: ' + error.message);
+        if (!isCurrent()) {
+            return '';
+        }
+        console.error(`[LocalAI] ${label} error:`, error);
+        sendToRenderer('update-status', `${label} error: ${error.message}`);
+        error.reported = true;
         throw error;
     }
 }
@@ -330,15 +379,12 @@ function removeNewLlamaCacheEntries() {
     }
 }
 
-async function prepareNativeFiles(llamaModelReference, whisperModel, signal) {
-    const binaryProgress = label => progress => {
-        sendToRenderer('update-status', formatDownloadStatus(label, progress));
-        sendDownloadProgress(label, progress);
-    };
+const binaryProgress = label => progress => {
+    sendToRenderer('update-status', formatDownloadStatus(label, progress));
+    sendDownloadProgress(label, progress);
+};
 
-    sendDownloadProgress('Checking Llama runner');
-    const llamaBinaryPath = await ensureNativeBinary('llama', binaryProgress('Llama runner'), signal);
-
+async function prepareWhisperFiles(whisperModel, signal) {
     sendDownloadProgress('Checking Whisper runner');
     const whisperBinaryPath = await ensureNativeBinary('whisper', binaryProgress('Whisper runner'), signal);
 
@@ -350,6 +396,15 @@ async function prepareNativeFiles(llamaModelReference, whisperModel, signal) {
     } finally {
         sendToRenderer('whisper-downloading', false);
     }
+
+    return { whisperBinaryPath, whisperModelPath };
+}
+
+async function prepareNativeFiles(llamaModelReference, whisperModel, signal) {
+    sendDownloadProgress('Checking Llama runner');
+    const llamaBinaryPath = await ensureNativeBinary('llama', binaryProgress('Llama runner'), signal);
+
+    const { whisperBinaryPath, whisperModelPath } = await prepareWhisperFiles(whisperModel, signal);
 
     sendDownloadProgress('Checking language model');
     const llamaFiles = await ensureLlamaModel(llamaModelReference, binaryProgress('Language model'), binaryProgress('Vision model'), signal);
@@ -450,11 +505,7 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
         sendDownloadProgress('Loading language model');
         await startLlamaServer(nativeFiles.llamaBinaryPath, nativeFiles.llamaModelPath, nativeFiles.projectorPath);
 
-        isSpeaking = false;
-        speechBuffers = [];
-        silenceFrameCount = 0;
-        speechFrameCount = 0;
-        resampleRemainder = Buffer.alloc(0);
+        resetSpeechState();
         localConversationHistory = [];
 
         initializeNewSession(profile, customPrompt);
@@ -483,6 +534,56 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
     }
 }
 
+async function initializeSubscriptionSession(provider, model, whisperModel, profile, customPrompt) {
+    console.log('[LocalAI] Initializing subscription session:', { provider, model, whisperModel, profile });
+    sendToRenderer('session-initializing', true);
+
+    try {
+        closeLocalSession();
+        initializationController = new AbortController();
+        llamaCacheSnapshot = getDirectoryEntries(path.join(getModelsDirectory(), 'llama'));
+        const subscriptionResponder = await createSubscriptionResponder(provider, model);
+        currentSystemPrompt = getSystemPrompt(profile, customPrompt, false);
+
+        let transcriptionAvailable = false;
+        if (isNativeRuntimeSupported()) {
+            const whisperFiles = await prepareWhisperFiles(whisperModel, initializationController.signal);
+            sendToRenderer('update-status', 'Starting Whisper...');
+            sendDownloadProgress('Starting Whisper');
+            await startWhisperServer(whisperFiles.whisperBinaryPath, whisperFiles.whisperModelPath);
+            transcriptionAvailable = true;
+        } else {
+            console.log(`[LocalAI] No Whisper runner for ${process.platform}/${process.arch}; speech will not be transcribed`);
+        }
+
+        resetSpeechState();
+        localConversationHistory = [];
+        responder = subscriptionResponder;
+
+        initializeNewSession(profile, customPrompt);
+        isLocalActive = true;
+        initializationController = null;
+        sendToRenderer('local-ai-download-progress', { active: false });
+        sendToRenderer('session-initializing', false);
+        sendToRenderer(
+            'update-status',
+            transcriptionAvailable
+                ? `${responder.label} ready - Listening...`
+                : `${responder.label} ready - speech transcription is not available on this platform, type or use Analyze Screen`
+        );
+        return { success: true, transcription: transcriptionAvailable, label: responder.label };
+    } catch (error) {
+        const wasCancelled = error.name === 'AbortError' || initializationController?.signal.aborted;
+        console.error('[LocalAI] Subscription initialization error:', error);
+        closeLocalSession();
+        sendToRenderer('local-ai-download-progress', { active: false });
+        sendToRenderer('session-initializing', false);
+        const message = wasCancelled ? 'Download cancelled' : error.message;
+        sendToRenderer('update-status', 'Error: ' + message);
+        return { success: false, cancelled: wasCancelled, error: message };
+    }
+}
+
 async function initializeTranscriptionSession(whisperModel, profile, customPrompt, responseHandler, providerLabel = 'AI') {
     if (typeof responseHandler !== 'function') {
         throw new TypeError('A transcription response handler is required.');
@@ -493,36 +594,20 @@ async function initializeTranscriptionSession(whisperModel, profile, customPromp
     try {
         closeLocalSession();
         initializationController = new AbortController();
-        const signal = initializationController.signal;
-        const progress = label => update => {
-            sendToRenderer('update-status', formatDownloadStatus(label, update));
-            sendDownloadProgress(label, update);
-        };
-
-        sendDownloadProgress('Checking Whisper runner');
-        const whisperBinaryPath = await ensureNativeBinary('whisper', progress('Whisper runner'), signal);
-
-        let whisperModelPath;
-        sendToRenderer('whisper-downloading', true);
-        try {
-            sendDownloadProgress('Checking Whisper model');
-            whisperModelPath = await ensureWhisperModel(whisperModel, progress('Whisper model'), signal);
-        } finally {
-            sendToRenderer('whisper-downloading', false);
-        }
-
+        llamaCacheSnapshot = getDirectoryEntries(path.join(getModelsDirectory(), 'llama'));
+        const whisperFiles = await prepareWhisperFiles(whisperModel, initializationController.signal);
         sendToRenderer('update-status', 'Starting Whisper...');
         sendDownloadProgress('Starting Whisper');
-        await startWhisperServer(whisperBinaryPath, whisperModelPath);
+        await startWhisperServer(whisperFiles.whisperBinaryPath, whisperFiles.whisperModelPath);
 
+        resetSpeechState();
         transcriptionResponseHandler = responseHandler;
-        activeProviderLabel = providerLabel;
         initializeNewSession(profile, customPrompt);
         isLocalActive = true;
         initializationController = null;
         sendToRenderer('local-ai-download-progress', { active: false });
         sendToRenderer('session-initializing', false);
-        sendToRenderer('update-status', `${activeProviderLabel} ready - Listening...`);
+        sendToRenderer('update-status', `${providerLabel} ready - Listening...`);
         return true;
     } catch (error) {
         const wasCancelled = error.name === 'AbortError' || initializationController?.signal.aborted;
@@ -535,8 +620,16 @@ async function initializeTranscriptionSession(whisperModel, profile, customPromp
     }
 }
 
+function resetSpeechState() {
+    isSpeaking = false;
+    speechBuffers = [];
+    silenceFrameCount = 0;
+    speechFrameCount = 0;
+    resampleRemainder = Buffer.alloc(0);
+}
+
 function processLocalAudio(monoChunk24k) {
-    if (!isLocalActive) return;
+    if (!isLocalActive || !whisperBaseUrl) return;
 
     const pcm16k = resample24kTo16k(monoChunk24k);
     if (pcm16k.length > 0) {
@@ -546,8 +639,12 @@ function processLocalAudio(monoChunk24k) {
 
 function closeLocalSession() {
     isLocalActive = false;
+    sessionGeneration += 1;
     initializationController?.abort();
     initializationController = null;
+    responder?.cancelAll();
+    responder = null;
+    transcriptionResponseHandler = null;
     stopNativeServer(llamaProcess);
     stopNativeServer(whisperProcess);
     llamaProcess = null;
@@ -555,15 +652,9 @@ function closeLocalSession() {
     llamaBaseUrl = null;
     whisperBaseUrl = null;
     llamaModel = null;
-    isSpeaking = false;
-    speechBuffers = [];
-    silenceFrameCount = 0;
-    speechFrameCount = 0;
-    resampleRemainder = Buffer.alloc(0);
+    resetSpeechState();
     localConversationHistory = [];
     currentSystemPrompt = null;
-    transcriptionResponseHandler = null;
-    activeProviderLabel = 'Local AI';
 }
 
 async function cancelLocalInitialization() {
@@ -585,73 +676,41 @@ function isLocalSessionActive() {
     return isLocalActive;
 }
 
+function hasResponder() {
+    return isLocalActive && Boolean(responder || llamaProcess);
+}
+
 async function sendLocalText(text) {
-    if (!isLocalActive || !llamaProcess) {
+    if (!hasResponder()) {
         return { success: false, error: 'No active local session' };
     }
 
     try {
-        await sendToLlama(text);
-        return { success: true };
+        await answer(text);
+        return { success: true, answered: true };
     } catch (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: error.message, reported: Boolean(error.reported) };
     }
 }
 
 async function sendLocalImage(base64Data, prompt) {
-    if (!isLocalActive || !llamaProcess) {
+    if (!hasResponder()) {
         return { success: false, error: 'No active local session' };
     }
 
-    const userMessage = {
-        role: 'user',
-        content: [
-            { type: 'text', text: prompt },
-            {
-                type: 'image_url',
-                image_url: {
-                    url: `data:image/jpeg;base64,${base64Data}`,
-                },
-            },
-        ],
-    };
-
-    localConversationHistory.push({ role: 'user', content: prompt });
-    if (localConversationHistory.length > 20) {
-        localConversationHistory = localConversationHistory.slice(-20);
-    }
-
+    const model = responder ? `${responder.label} ${responder.model || 'default'}` : llamaModel;
     try {
-        sendToRenderer('update-status', 'Analyzing image...');
-        const messages = [
-            { role: 'system', content: currentSystemPrompt || 'You are a helpful assistant.' },
-            ...localConversationHistory.slice(0, -1),
-            userMessage,
-        ];
-
-        let isFirst = true;
-        const fullText = await requestLlama(messages, text => {
-            sendToRenderer(isFirst ? 'new-response' : 'update-response', text);
-            isFirst = false;
-        });
-
-        if (fullText.trim()) {
-            localConversationHistory.push({ role: 'assistant', content: fullText.trim() });
-            saveConversationTurn(prompt, fullText);
-        }
-
-        sendToRenderer('update-status', 'Listening...');
-        return { success: true, text: fullText, model: llamaModel };
+        const text = await answer(prompt, base64Data);
+        return { success: true, text, model };
     } catch (error) {
-        console.error('[LocalAI] Image error:', error);
-        sendToRenderer('update-status', 'Local AI image error: ' + error.message);
         return { success: false, error: error.message };
     }
 }
 
 module.exports = {
-    initializeLocalSession,
+    initializeSubscriptionSession,
     initializeTranscriptionSession,
+    initializeLocalSession,
     cancelLocalInitialization,
     processLocalAudio,
     closeLocalSession,

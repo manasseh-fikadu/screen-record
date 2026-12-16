@@ -170,29 +170,26 @@ async function initializeLocal(profile = 'interview') {
     return result;
 }
 
+async function initializeSubscription(profile = 'interview') {
+    const prefs = await storage.getPreferences();
+    const result = await ipcRenderer.invoke(
+        'initialize-subscription',
+        prefs.subscriptionProvider || 'claude',
+        prefs.subscriptionModel || '',
+        prefs.whisperModel || 'tiny.en',
+        profile,
+        prefs.customPrompt || ''
+    );
+    if (!result.success) {
+        cheatingDaddy.setStatus('error');
+    } else if (result.transcription) {
+        cheatingDaddy.setStatus(`${result.label} Live`);
+    }
+    return result;
+}
+
 async function cancelLocalInitialization() {
     return ipcRenderer.invoke('cancel-local-initialization');
-}
-
-async function getCodexStatus() {
-    return ipcRenderer.invoke('codex:get-status');
-}
-
-async function connectCodex() {
-    return ipcRenderer.invoke('codex:connect');
-}
-
-async function initializeCodex(profile = 'interview') {
-    const prefs = await storage.getPreferences();
-    const whisperModel = prefs.whisperModel || 'tiny.en';
-    const customPrompt = prefs.customPrompt || '';
-    const success = await ipcRenderer.invoke('initialize-codex', whisperModel, profile, customPrompt);
-    if (success) {
-        cheatingDaddy.setStatus('GPT-5.6 Terra Live');
-        return true;
-    }
-    cheatingDaddy.setStatus('Codex connection required');
-    return false;
 }
 
 async function initializeOpenAICompat(profile = 'interview') {
@@ -1140,11 +1137,9 @@ const cheatingDaddy = {
     initializeGemini,
     initializeCloud,
     initializeLocal,
+    initializeSubscription,
     cancelLocalInitialization,
-    initializeCodex,
     initializeOpenAICompat,
-    getCodexStatus,
-    connectCodex,
     startCapture,
     stopCapture,
     sendTextMessage,

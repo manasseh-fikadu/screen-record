@@ -1,5 +1,10 @@
 import { html, css, LitElement } from '../../assets/lit-core-2.7.4.min.js';
 
+const SUBSCRIPTION_PROVIDERS = [
+    { value: 'claude', label: 'Claude (Pro or Max plan)', cli: 'Claude Code', modelPlaceholder: 'sonnet (default), opus or haiku', signIn: 'claude' },
+    { value: 'codex', label: 'ChatGPT (Plus or Pro plan)', cli: 'Codex CLI', modelPlaceholder: 'gpt-5.6-terra (default)', signIn: 'codex login' },
+];
+
 const LOCAL_LLM_PRESETS = [
     { value: 'unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M', label: 'Qwen 3.5 0.8B Q4 — 0.74 GB · Fastest' },
     { value: 'unsloth/Qwen3.5-0.8B-GGUF:Q8_0', label: 'Qwen 3.5 0.8B Q8 — 1.02 GB' },
@@ -296,30 +301,6 @@ export class MainView extends LitElement {
             text-decoration: underline;
         }
 
-        .codex-status-card {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: var(--space-md);
-            padding: 12px;
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            background: var(--bg-elevated);
-        }
-
-        .codex-status-copy {
-            display: flex;
-            flex-direction: column;
-            gap: 3px;
-            min-width: 0;
-        }
-
-        .codex-status-title {
-            color: var(--text-primary);
-            font-size: var(--font-size-sm);
-            font-weight: var(--font-weight-semibold);
-        }
-
         .codex-status-detail {
             color: var(--text-muted);
             font-size: var(--font-size-xs);
@@ -328,23 +309,6 @@ export class MainView extends LitElement {
 
         .codex-status-detail.error {
             color: var(--danger, #ef4444);
-        }
-
-        .codex-connect-button {
-            flex: 0 0 auto;
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            background: var(--bg-surface);
-            color: var(--text-primary);
-            padding: 8px 10px;
-            cursor: pointer;
-            font: inherit;
-            font-size: var(--font-size-xs);
-        }
-
-        .codex-connect-button:disabled {
-            opacity: 0.5;
-            cursor: wait;
         }
 
         .whisper-label-row {
@@ -769,9 +733,8 @@ export class MainView extends LitElement {
         _useCustomLocalLlmModel: { state: true },
         _whisperModel: { state: true },
         _showLocalHelp: { state: true },
-        _codexStatus: { state: true },
-        _codexConnecting: { state: true },
-        _codexError: { state: true },
+        _subscriptionProvider: { state: true },
+        _subscriptionModel: { state: true },
         _compatBaseUrl: { state: true },
         _compatModel: { state: true },
         _compatKey: { state: true },
@@ -806,9 +769,8 @@ export class MainView extends LitElement {
         this._localLlmModel = 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M';
         this._useCustomLocalLlmModel = false;
         this._whisperModel = 'tiny.en';
-        this._codexStatus = null;
-        this._codexConnecting = false;
-        this._codexError = '';
+        this._subscriptionProvider = 'claude';
+        this._subscriptionModel = '';
         this._compatBaseUrl = 'https://api.morphllm.com/v1';
         this._compatModel = 'morph-kimik3-fast';
         this._compatKey = '';
@@ -833,9 +795,14 @@ export class MainView extends LitElement {
             ]);
 
             const storedMode = prefs.providerMode || 'byok';
-            this._mode = storedMode === 'cloud' ? 'byok' : storedMode;
+            this._mode = storedMode === 'cloud' ? 'byok' : storedMode === 'codex' ? 'subscription' : storedMode;
 
-            if (storedMode === 'cloud') {
+            if (storedMode === 'codex') {
+                await cheatingDaddy.storage.updatePreference('subscriptionProvider', 'codex');
+                prefs.subscriptionProvider = 'codex';
+            }
+
+            if (storedMode === 'cloud' || storedMode === 'codex') {
                 await cheatingDaddy.storage.updatePreference('providerMode', this._mode);
             }
 
@@ -853,13 +820,13 @@ export class MainView extends LitElement {
             this._localLlmModel = prefs.localLlmModel || 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M';
             this._useCustomLocalLlmModel = !LOCAL_LLM_PRESETS.some(preset => preset.value === this._localLlmModel);
             this._whisperModel = prefs.whisperModel || 'tiny.en';
+            this._subscriptionProvider = SUBSCRIPTION_PROVIDERS.some(p => p.value === prefs.subscriptionProvider)
+                ? prefs.subscriptionProvider
+                : 'claude';
+            this._subscriptionModel = prefs.subscriptionModel || '';
             this._compatBaseUrl = prefs.openaiCompatBaseUrl || this._compatBaseUrl;
             this._compatModel = prefs.openaiCompatModel || this._compatModel;
             this._compatHasKey = await cheatingDaddy.storage.hasOpenAICompatApiKey().catch(() => false);
-
-            if (this._mode === 'codex') {
-                await this._refreshCodexStatus();
-            }
 
             this.requestUpdate();
         } catch (e) {
@@ -1002,39 +969,10 @@ export class MainView extends LitElement {
         this._mode = mode;
         this._tokenError = false;
         this._keyError = false;
-        this._compatError = '';
         this._startError = '';
+        this._compatError = '';
         await cheatingDaddy.storage.updatePreference('providerMode', mode);
-        if (mode === 'codex') await this._refreshCodexStatus();
         this.requestUpdate();
-    }
-
-    async _refreshCodexStatus() {
-        this._codexError = '';
-        try {
-            this._codexStatus = await cheatingDaddy.getCodexStatus();
-        } catch (error) {
-            this._codexStatus = null;
-            this._codexError = error.message;
-        }
-        this.requestUpdate();
-    }
-
-    async _connectCodex() {
-        if (this._codexConnecting) return;
-        this._codexConnecting = true;
-        this._codexError = '';
-        this.requestUpdate();
-        try {
-            const result = await cheatingDaddy.connectCodex();
-            await this._refreshCodexStatus();
-            if (!result.success) this._codexError = result.error || 'Could not connect Codex.';
-        } catch (error) {
-            this._codexError = error.message;
-        } finally {
-            this._codexConnecting = false;
-            this.requestUpdate();
-        }
     }
 
     async _saveToken(val) {
@@ -1111,6 +1049,18 @@ export class MainView extends LitElement {
         await this._saveLocalLlmModel(value);
     }
 
+    async _saveSubscriptionProvider(val) {
+        this._subscriptionProvider = val;
+        this._startError = '';
+        await cheatingDaddy.storage.updatePreference('subscriptionProvider', val);
+        this.requestUpdate();
+    }
+
+    async _saveSubscriptionModel(val) {
+        this._subscriptionModel = val;
+        await cheatingDaddy.storage.updatePreference('subscriptionModel', val.trim());
+    }
+
     async _saveCompatBaseUrl(val) {
         this._compatBaseUrl = val;
         this._compatError = '';
@@ -1176,10 +1126,6 @@ export class MainView extends LitElement {
                 this.requestUpdate();
                 return;
             }
-        } else if (this._mode === 'codex' && !this._codexStatus?.subscription) {
-            this._codexError = 'Connect a ChatGPT subscription before starting.';
-            this.requestUpdate();
-            return;
         }
 
         this.onStart();
@@ -1188,7 +1134,6 @@ export class MainView extends LitElement {
     triggerApiKeyError(message = '', { keyError = true } = {}) {
         this._keyError = keyError && this._mode === 'byok';
         this._startError = message || '';
-        if (this._mode === 'codex' && !message) this._codexError = 'Codex is not connected with a ChatGPT subscription.';
         if (this._mode === 'compat' && !message) this._compatError = 'Could not start. Check the base URL, model and API key.';
         if (this._keyError) {
             this._revealKeyField();
@@ -1197,9 +1142,7 @@ export class MainView extends LitElement {
         this._keyErrorTimer = setTimeout(() => {
             this._tokenError = false;
             this._keyError = false;
-            this._codexError = '';
             this._compatError = '';
-            this.requestUpdate();
         }, 2000);
     }
 
@@ -1215,7 +1158,7 @@ export class MainView extends LitElement {
 
     _renderStartButton() {
         const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
-        const isDownloading = this._mode === 'local' && this.downloadProgress.active;
+        const isDownloading = this._mode !== 'byok' && this.downloadProgress.active;
         const percentage = this.downloadProgress.percentage;
         const hasPercentage = Number.isFinite(percentage);
 
@@ -1403,9 +1346,9 @@ export class MainView extends LitElement {
             <!-- Cloud promo intentionally removed from the active UI. -->
 
             <div class="mode-links">
-                <button class="mode-link" @click=${() => this._saveMode('codex')}>Use Codex subscription</button>
-                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
                 <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
+                <button class="mode-link" @click=${() => this._saveMode('subscription')}>Use Claude or ChatGPT plan</button>
+                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
             </div>
         `;
     }
@@ -1449,6 +1392,20 @@ export class MainView extends LitElement {
                 </div>
             </details>
 
+            ${this._renderWhisperSection()} ${this._renderStartButton()} ${this._renderDivider()}
+
+            <!-- Cloud promo intentionally removed from the active UI. -->
+
+            <div class="mode-links">
+                <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>
+                <button class="mode-link" @click=${() => this._saveMode('subscription')}>Use Claude or ChatGPT plan</button>
+                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
+            </div>
+        `;
+    }
+
+    _renderWhisperSection() {
+        return html`
             <details class="config-section">
                 <summary class="config-summary">
                     <span class="config-summary-text">
@@ -1472,73 +1429,51 @@ export class MainView extends LitElement {
                     </div>
                 </div>
             </details>
-
-            ${this._renderStartButton()} ${this._renderDivider()}
-
-            <!-- Cloud promo intentionally removed from the active UI. -->
-
-            <div class="mode-links">
-                <button class="mode-link" @click=${() => this._saveMode('codex')}>Use Codex subscription</button>
-                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
-                <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>
-            </div>
         `;
     }
 
-    _renderCodexMode() {
-        const connected = this._codexStatus?.subscription;
-        const installed = this._codexStatus?.installed !== false;
-        const statusTitle = connected ? 'ChatGPT subscription connected' : installed ? 'Connect your ChatGPT subscription' : 'Codex CLI required';
-        const statusDetail = this._codexError || this._codexStatus?.message || 'Checking Codex login...';
+    // ── Subscription mode ──
 
+    _renderSubscriptionMode() {
+        const provider = SUBSCRIPTION_PROVIDERS.find(p => p.value === this._subscriptionProvider) || SUBSCRIPTION_PROVIDERS[0];
         return html`
-            <div class="codex-status-card">
-                <div class="codex-status-copy">
-                    <div class="codex-status-title">${statusTitle}</div>
-                    <div class="codex-status-detail ${this._codexError ? 'error' : ''}">${statusDetail}</div>
+            <details class="config-section" open>
+                <summary class="config-summary">
+                    <span class="config-summary-text">
+                        <span class="config-summary-title">AI responses</span>
+                        <span class="config-summary-description">${provider.label} through ${provider.cli}</span>
+                    </span>
+                    ${this._renderConfigChevron()}
+                </summary>
+                <div class="config-content">
+                    <div class="form-group">
+                        <label class="form-label">Subscription</label>
+                        <select .value=${provider.value} @change=${e => this._saveSubscriptionProvider(e.target.value)}>
+                            ${SUBSCRIPTION_PROVIDERS.map(p => html`<option value=${p.value} ?selected=${p.value === provider.value}>${p.label}</option>`)}
+                        </select>
+                        <div class="form-hint">
+                            Uses ${provider.cli} on this computer. Sign in once by running <code>${provider.signIn}</code> in a terminal.
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">Model</label>
+                        <input
+                            type="text"
+                            placeholder=${provider.modelPlaceholder}
+                            .value=${this._subscriptionModel}
+                            @input=${e => this._saveSubscriptionModel(e.target.value)}
+                        />
+                    </div>
                 </div>
-                ${
-                    installed && !connected
-                        ? html`
-                              <button class="codex-connect-button" ?disabled=${this._codexConnecting} @click=${() => this._connectCodex()}>
-                                  ${this._codexConnecting ? 'Connecting…' : 'Connect'}
-                              </button>
-                          `
-                        : !installed
-                          ? html`
-                                <button class="codex-connect-button" @click=${() => this.onExternalLink('https://learn.chatgpt.com/docs/codex/cli')}>
-                                    Install
-                                </button>
-                            `
-                          : ''
-                }
-            </div>
+            </details>
 
-            <div class="form-group">
-                <label class="form-label">Model</label>
-                <input type="text" value="GPT-5.6 Terra" disabled />
-                <div class="form-hint">Uses <code>gpt-5.6-terra</code> through your Codex subscription</div>
-            </div>
-
-            <div class="form-group">
-                <div class="whisper-label-row">
-                    <label class="form-label">Local Whisper Model</label>
-                    ${this.whisperDownloading ? html`<div class="whisper-spinner"></div>` : ''}
-                </div>
-                <select .value=${this._whisperModel} @change=${e => this._saveWhisperModel(e.target.value)}>
-                    <option value="tiny.en" ?selected=${this._whisperModel === 'tiny.en'}>Tiny English (75 MB, fastest)</option>
-                    <option value="base.en" ?selected=${this._whisperModel === 'base.en'}>Base English (142 MB)</option>
-                    <option value="small.en" ?selected=${this._whisperModel === 'small.en'}>Small English (466 MB, most accurate)</option>
-                </select>
-                <div class="form-hint">Audio is transcribed locally; text and screenshots are sent to Codex.</div>
-            </div>
-
-            ${this._renderStartButton()} ${this._renderDivider()}
+            ${this._renderWhisperSection()} ${this._renderStartButton()} ${this._renderDivider()}
 
             <div class="mode-links">
-                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
                 <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>
                 <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
+                <button class="mode-link" @click=${() => this._saveMode('compat')}>Use another API</button>
             </div>
         `;
     }
@@ -1594,7 +1529,7 @@ export class MainView extends LitElement {
 
             <div class="mode-links">
                 <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>
-                <button class="mode-link" @click=${() => this._saveMode('codex')}>Use Codex subscription</button>
+                <button class="mode-link" @click=${() => this._saveMode('subscription')}>Use Claude or ChatGPT plan</button>
                 <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
             </div>
         `;
@@ -1625,17 +1560,28 @@ export class MainView extends LitElement {
                           `
                         : html`
                               <div class="page-title">
-                                  ${html`Cheating Daddy <span class="mode-suffix">${this._mode === 'codex' ? 'Codex' : this._mode === 'compat' ? 'API' : 'BYOK'}</span>`}
+                                  Cheating Daddy
+                                  <span class="mode-suffix"
+                                      >${this._mode === 'subscription' ? 'Subscription' : this._mode === 'compat' ? 'API' : 'BYOK'}</span
+                                  >
                               </div>
                           `
                 }
                 <div class="page-subtitle">
-                    ${this._mode === 'byok' ? 'Bring your own API keys' : this._mode === 'codex' ? 'Use GPT-5.6 Terra with your ChatGPT subscription' : this._mode === 'compat' ? 'Use any OpenAI-compatible API' : 'Run models locally on your machine'}
+                    ${
+                        this._mode === 'byok'
+                            ? 'Bring your own API keys'
+                            : this._mode === 'subscription'
+                              ? 'Use your Claude or ChatGPT plan'
+                              : this._mode === 'compat'
+                                ? 'Use any OpenAI-compatible API'
+                                : 'Run models locally on your machine'
+                    }
                 </div>
 
                 <!-- Cloud mode render branch intentionally disabled. -->
                 ${this._mode === 'byok' ? this._renderByokMode() : ''} ${this._mode === 'local' ? this._renderLocalMode() : ''}
-                ${this._mode === 'codex' ? this._renderCodexMode() : ''} ${this._mode === 'compat' ? this._renderCompatMode() : ''}
+                ${this._mode === 'subscription' ? this._renderSubscriptionMode() : ''} ${this._mode === 'compat' ? this._renderCompatMode() : ''}
             </div>
             ${this._mode === 'local' && this._showLocalHelp ? this._renderLocalHelp(closeIcon) : ''}
         `;

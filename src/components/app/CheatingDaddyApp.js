@@ -616,7 +616,8 @@ export class CheatingDaddyApp extends LitElement {
 
     async _startSession() {
         const prefs = await cheatingDaddy.storage.getPreferences();
-        const providerMode = prefs.providerMode === 'cloud' ? 'byok' : prefs.providerMode || 'byok';
+        const storedMode = prefs.providerMode || 'byok';
+        const providerMode = storedMode === 'cloud' ? 'byok' : storedMode === 'codex' ? 'subscription' : storedMode;
 
         if (providerMode === 'cloud') {
             const creds = await cheatingDaddy.storage.getCredentials();
@@ -630,23 +631,17 @@ export class CheatingDaddyApp extends LitElement {
                 this._showStartError();
                 return;
             }
-        } else if (providerMode === 'local') {
-            const result = await cheatingDaddy.initializeLocal(this.selectedProfile);
+        } else if (providerMode === 'local' || providerMode === 'subscription') {
+            const result =
+                providerMode === 'local'
+                    ? await cheatingDaddy.initializeLocal(this.selectedProfile)
+                    : await cheatingDaddy.initializeSubscription(this.selectedProfile);
             if (!result.success) {
                 this._showStartError(result.cancelled ? '' : result.error, { keyError: false });
                 return;
             }
         } else if (providerMode === 'compat') {
             const success = await cheatingDaddy.initializeOpenAICompat(this.selectedProfile);
-            if (!success) {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
-                return;
-            }
-        } else if (providerMode === 'codex') {
-            const success = await cheatingDaddy.initializeCodex(this.selectedProfile);
             if (!success) {
                 const mainView = this.shadowRoot.querySelector('main-view');
                 if (mainView && mainView.triggerApiKeyError) {
@@ -732,6 +727,10 @@ export class CheatingDaddyApp extends LitElement {
 
     async handleSendText(message) {
         const result = await window.cheatingDaddy.sendTextMessage(message);
+        // Local and subscription sessions resolve after the answer and set their own status.
+        if (result.answered || result.reported) {
+            return;
+        }
         if (!result.success) {
             this.setStatus('Error sending message: ' + result.error);
         } else {

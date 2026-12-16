@@ -464,7 +464,7 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
         sendToRenderer('session-initializing', false);
         sendToRenderer('update-status', 'Local AI ready - Listening...');
         console.log('[LocalAI] Native session initialized successfully');
-        return true;
+        return { success: true };
     } catch (error) {
         const wasCancelled = error.name === 'AbortError' || initializationController?.signal.aborted;
         if (wasCancelled) {
@@ -479,7 +479,7 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
         sendToRenderer('local-ai-download-progress', { active: false });
         sendToRenderer('session-initializing', false);
         sendToRenderer('update-status', wasCancelled ? 'Local AI download cancelled' : 'Local AI error: ' + error.message);
-        return false;
+        return { success: false, cancelled: wasCancelled, error: wasCancelled ? 'Local AI download cancelled' : error.message };
     }
 }
 

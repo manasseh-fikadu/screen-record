@@ -149,15 +149,14 @@ function arrayBufferToBase64(buffer) {
 
 async function initializeGemini(profile = 'interview', language = 'en-US') {
     const apiKey = await storage.getApiKey();
-    if (apiKey) {
-        const prefs = await storage.getPreferences();
-        const success = await ipcRenderer.invoke('initialize-gemini', apiKey, prefs.customPrompt || '', profile, language);
-        if (success) {
-            cheatingDaddy.setStatus('Live');
-        } else {
-            cheatingDaddy.setStatus('error');
-        }
+    if (!apiKey) {
+        return { success: false, error: 'Gemini API key is missing' };
     }
+
+    const prefs = await storage.getPreferences();
+    const result = await ipcRenderer.invoke('initialize-gemini', apiKey, prefs.customPrompt || '', profile, language);
+    cheatingDaddy.setStatus(result.success ? 'Live' : 'error');
+    return result;
 }
 
 async function initializeLocal(profile = 'interview') {
@@ -166,14 +165,9 @@ async function initializeLocal(profile = 'interview') {
     const whisperModel = prefs.whisperModel || 'tiny.en';
     const customPrompt = prefs.customPrompt || '';
 
-    const success = await ipcRenderer.invoke('initialize-local', localLlmModel, whisperModel, profile, customPrompt);
-    if (success) {
-        cheatingDaddy.setStatus('Local AI Live');
-        return true;
-    } else {
-        cheatingDaddy.setStatus('error');
-        return false;
-    }
+    const result = await ipcRenderer.invoke('initialize-local', localLlmModel, whisperModel, profile, customPrompt);
+    cheatingDaddy.setStatus(result.success ? 'Local AI Live' : 'error');
+    return result;
 }
 
 async function cancelLocalInitialization() {
@@ -241,7 +235,14 @@ ipcRenderer.on('update-status', (event, status) => {
     cheatingDaddy.setStatus(status);
 });
 
-async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
+let captureStarting = null;
+
+function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
+    captureStarting = startCaptureStreams(screenshotIntervalSeconds, imageQuality);
+    return captureStarting;
+}
+
+async function startCaptureStreams(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
     // Store the image quality for manual screenshots
     currentImageQuality = imageQuality;
 
@@ -605,8 +606,13 @@ async function captureManualScreenshot(imageQuality = null) {
     console.log('Manual screenshot triggered');
     const quality = imageQuality || currentImageQuality;
 
+    if (captureStarting) {
+        await captureStarting;
+    }
+
     if (!mediaStream) {
         console.error('No media stream available');
+        cheatingDaddy.addNewResponse('Error: screen capture is not running. End the session and start it again to allow screen recording.');
         return;
     }
 
@@ -633,6 +639,7 @@ async function captureManualScreenshot(imageQuality = null) {
     // Check if video is ready
     if (hiddenVideo.readyState < 2) {
         console.warn('Video not ready yet, skipping screenshot');
+        cheatingDaddy.addNewResponse('Error: screen capture is not ready yet. Try again in a moment.');
         return;
     }
 
@@ -669,6 +676,7 @@ async function captureManualScreenshot(imageQuality = null) {
         async blob => {
             if (!blob) {
                 console.error('Failed to create blob from canvas');
+                cheatingDaddy.addNewResponse('Error: could not encode the screenshot.');
                 return;
             }
 
@@ -678,6 +686,7 @@ async function captureManualScreenshot(imageQuality = null) {
 
                 if (!base64data || base64data.length < 100) {
                     console.error('Invalid base64 data generated');
+                    cheatingDaddy.addNewResponse('Error: could not encode the screenshot.');
                     return;
                 }
 

@@ -388,6 +388,7 @@ export class CheatingDaddyApp extends LitElement {
         _updateAvailable: { state: true },
         _whisperDownloading: { state: true },
         _localAiDownloadProgress: { state: true },
+        _isStarting: { state: true },
     };
 
     constructor() {
@@ -414,6 +415,7 @@ export class CheatingDaddyApp extends LitElement {
         this._updateAvailable = false;
         this._whisperDownloading = false;
         this._localAiDownloadProgress = { active: false, label: '', percentage: null };
+        this._isStarting = false;
         this._localVersion = '';
 
         this._loadFromStorage();
@@ -595,35 +597,43 @@ export class CheatingDaddyApp extends LitElement {
 
     // ── Session start ──
 
+    _showStartError(message, { keyError = true } = {}) {
+        const mainView = this.shadowRoot.querySelector('main-view');
+        if (mainView && mainView.triggerApiKeyError) {
+            mainView.triggerApiKeyError(message, { keyError });
+        }
+    }
+
     async handleStart() {
+        if (this._isStarting || this.currentView === 'assistant') return;
+        this._isStarting = true;
+        try {
+            await this._startSession();
+        } finally {
+            this._isStarting = false;
+        }
+    }
+
+    async _startSession() {
         const prefs = await cheatingDaddy.storage.getPreferences();
         const providerMode = prefs.providerMode === 'cloud' ? 'byok' : prefs.providerMode || 'byok';
 
         if (providerMode === 'cloud') {
             const creds = await cheatingDaddy.storage.getCredentials();
             if (!creds.cloudToken || creds.cloudToken.trim() === '') {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
+                this._showStartError();
                 return;
             }
 
             const success = await cheatingDaddy.initializeCloud(this.selectedProfile);
             if (!success) {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
+                this._showStartError();
                 return;
             }
         } else if (providerMode === 'local') {
-            const success = await cheatingDaddy.initializeLocal(this.selectedProfile);
-            if (!success) {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
+            const result = await cheatingDaddy.initializeLocal(this.selectedProfile);
+            if (!result.success) {
+                this._showStartError(result.cancelled ? '' : result.error, { keyError: false });
                 return;
             }
         } else if (providerMode === 'compat') {
@@ -646,15 +656,16 @@ export class CheatingDaddyApp extends LitElement {
             }
         } else {
             const apiKey = await cheatingDaddy.storage.getApiKey();
-            if (!apiKey || apiKey === '') {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
+            if (!apiKey || apiKey.trim() === '') {
+                this._showStartError('Enter your Gemini API key to start.');
                 return;
             }
 
-            await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            const result = await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            if (!result.success) {
+                this._showStartError(result.error, { keyError: /api key/i.test(result.error || '') });
+                return;
+            }
         }
 
         cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
@@ -769,6 +780,7 @@ export class CheatingDaddyApp extends LitElement {
                         .selectedProfile=${this.selectedProfile}
                         .onProfileChange=${p => this.handleProfileChange(p)}
                         .onStart=${() => this.handleStart()}
+                        .isInitializing=${this._isStarting}
                         .onExternalLink=${url => this.handleExternalLinkClick(url)}
                         .whisperDownloading=${this._whisperDownloading}
                         .downloadProgress=${this._localAiDownloadProgress}

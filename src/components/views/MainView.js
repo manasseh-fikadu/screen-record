@@ -468,6 +468,14 @@ export class MainView extends LitElement {
             text-decoration: underline;
         }
 
+        .start-error {
+            margin-top: var(--space-xs);
+            font-size: var(--font-size-xs);
+            color: var(--danger, #ef4444);
+            overflow-wrap: anywhere;
+            user-select: text;
+        }
+
         @keyframes download-progress-slide {
             from {
                 transform: translateX(-105%);
@@ -755,6 +763,7 @@ export class MainView extends LitElement {
         _disableGroqThinking: { state: true },
         _tokenError: { state: true },
         _keyError: { state: true },
+        _startError: { state: true },
         // Local AI state
         _localLlmModel: { state: true },
         _useCustomLocalLlmModel: { state: true },
@@ -792,6 +801,7 @@ export class MainView extends LitElement {
         this._disableGroqThinking = true;
         this._tokenError = false;
         this._keyError = false;
+        this._startError = '';
         this._showLocalHelp = false;
         this._localLlmModel = 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M';
         this._useCustomLocalLlmModel = false;
@@ -993,6 +1003,7 @@ export class MainView extends LitElement {
         this._tokenError = false;
         this._keyError = false;
         this._compatError = '';
+        this._startError = '';
         await cheatingDaddy.storage.updatePreference('providerMode', mode);
         if (mode === 'codex') await this._refreshCodexStatus();
         this.requestUpdate();
@@ -1039,6 +1050,7 @@ export class MainView extends LitElement {
     async _saveGeminiKey(val) {
         this._geminiKey = val;
         this._keyError = false;
+        this._startError = '';
         await cheatingDaddy.storage.setApiKey(val);
         this.requestUpdate();
     }
@@ -1147,11 +1159,11 @@ export class MainView extends LitElement {
 
     _handleStart() {
         if (this.isInitializing || this.downloadProgress.active) return;
+        this._startError = '';
 
         if (this._mode === 'byok') {
             if (!this._geminiKey.trim()) {
-                this._keyError = true;
-                this.requestUpdate();
+                this.triggerApiKeyError('Enter your Gemini API key to start.');
                 return;
             }
         } else if (this._mode === 'local') {
@@ -1173,18 +1185,30 @@ export class MainView extends LitElement {
         this.onStart();
     }
 
-    triggerApiKeyError() {
-        this._keyError = this._mode === 'byok';
-        if (this._mode === 'codex') this._codexError = 'Codex is not connected with a ChatGPT subscription.';
-        if (this._mode === 'compat') this._compatError = 'Could not start. Check the base URL, model and API key.';
-        this.requestUpdate();
-        setTimeout(() => {
+    triggerApiKeyError(message = '', { keyError = true } = {}) {
+        this._keyError = keyError && this._mode === 'byok';
+        this._startError = message || '';
+        if (this._mode === 'codex' && !message) this._codexError = 'Codex is not connected with a ChatGPT subscription.';
+        if (this._mode === 'compat' && !message) this._compatError = 'Could not start. Check the base URL, model and API key.';
+        if (this._keyError) {
+            this._revealKeyField();
+        }
+        clearTimeout(this._keyErrorTimer);
+        this._keyErrorTimer = setTimeout(() => {
             this._tokenError = false;
             this._keyError = false;
             this._codexError = '';
             this._compatError = '';
             this.requestUpdate();
         }, 2000);
+    }
+
+    async _revealKeyField() {
+        await this.updateComplete;
+        const input = this.shadowRoot.querySelector('input.error');
+        const section = input?.closest('details');
+        if (section) section.open = true;
+        input?.focus();
     }
 
     // ── Render helpers ──
@@ -1255,7 +1279,7 @@ export class MainView extends LitElement {
                         : ''
                 }
                 <span class="btn-label">
-                    ${isDownloading ? (hasPercentage ? `${percentage}%` : 'Preparing...') : 'Start Session'}
+                    ${isDownloading ? (hasPercentage ? `${percentage}%` : 'Preparing...') : this.isInitializing ? 'Starting...' : 'Start Session'}
                     ${isDownloading ? '' : html`<span class="shortcut-hint">${isMac ? cmdIcon : ctrlIcon}${enterIcon}</span>`}
                 </span>
             </button>
@@ -1269,6 +1293,7 @@ export class MainView extends LitElement {
                       `
                     : ''
             }
+            ${this._startError ? html`<div class="start-error" role="alert">${this._startError}</div>` : ''}
         `;
     }
 

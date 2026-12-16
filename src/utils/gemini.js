@@ -72,6 +72,8 @@ let sessionParams = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAY = 2000;
+const LIVE_SETUP_TIMEOUT_MS = 15000;
+let lastSessionError = null;
 
 function sendToRenderer(channel, data) {
     const windows = BrowserWindow.getAllWindows();
@@ -643,7 +645,8 @@ async function sendToGemma(transcription) {
 async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'interview', language = 'en-US', isReconnect = false) {
     if (isInitializingSession) {
         console.log('Session initialization already in progress');
-        return false;
+        lastSessionError = 'A session is already starting';
+        return null;
     }
 
     isInitializingSession = true;
@@ -670,20 +673,40 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     const systemPrompt = getSystemPrompt(profile, customPrompt, googleSearchEnabled);
     currentSystemPrompt = systemPrompt; // Store for Groq
 
-    // Initialize new conversation session only on first connect
     if (!isReconnect) {
-        initializeNewSession(profile, customPrompt);
+        isUserClosing = false;
     }
 
+    // live.connect() resolves when the socket opens, before the server accepts the
+    // setup, and never settles if the socket fails to open. Auth and model errors
+    // arrive as a close after open, so the session only counts once setupComplete arrives.
+    let setupState = 'pending';
+    let settleSetup;
+    const setupResult = new Promise(resolve => {
+        settleSetup = result => {
+            if (setupState !== 'pending') return;
+            setupState = result.ok ? 'ready' : 'failed';
+            resolve(result);
+        };
+    });
+    const setupTimer = setTimeout(() => settleSetup({ ok: false, error: 'Timed out connecting to Gemini Live' }), LIVE_SETUP_TIMEOUT_MS);
+
     try {
-        const session = await client.live.connect({
+        const sessionPromise = client.live.connect({
             model: getConfig().geminiLiveModel,
             callbacks: {
                 onopen: function () {
                     logTransportEvent('gemini.live.opened', {});
-                    sendToRenderer('update-status', 'Live session connected');
                 },
                 onmessage: function (message) {
+                    if (setupState === 'failed') return;
+                    if (message.setupComplete) {
+                        if (!isReconnect) {
+                            sendToRenderer('update-status', 'Live session connected');
+                        }
+                        settleSetup({ ok: true });
+                    }
+
                     console.log('----------------', message);
                     logTransportEvent('gemini.live.message', message);
 
@@ -729,6 +752,10 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     logTransportEvent('gemini.live.error', {
                         error: e.message,
                     });
+                    if (setupState !== 'ready') {
+                        settleSetup({ ok: false, error: e.message || 'Could not connect to Gemini Live' });
+                        return;
+                    }
                     sendToRenderer('update-status', 'Error: ' + e.message);
                 },
                 onclose: function (e) {
@@ -736,6 +763,11 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     logTransportEvent('gemini.live.closed', {
                         reason: e.reason,
                     });
+
+                    if (setupState !== 'ready') {
+                        settleSetup({ ok: false, error: e.reason || 'Gemini Live closed the connection' });
+                        return;
+                    }
 
                     // Don't reconnect if user intentionally closed
                     if (isUserClosing) {
@@ -772,19 +804,34 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                 },
             },
         });
+        sessionPromise.catch(error => settleSetup({ ok: false, error: error.message }));
 
-        isInitializingSession = false;
-        if (!isReconnect) {
-            sendToRenderer('session-initializing', false);
+        const setup = await setupResult;
+        if (!setup.ok) {
+            sessionPromise.then(session => session.close()).catch(() => {});
+            throw new Error(setup.error);
         }
+        const session = await sessionPromise;
+
+        // Initialize new conversation session only on first connect
+        if (!isReconnect) {
+            initializeNewSession(profile, customPrompt);
+        }
+        lastSessionError = null;
         return session;
     } catch (error) {
-        console.error('Failed to initialize Gemini session:', error);
+        console.error('Failed to initialize Gemini session:', error.message);
+        lastSessionError = error.message;
+        if (!isReconnect) {
+            sendToRenderer('update-status', 'Error: ' + error.message);
+        }
+        return null;
+    } finally {
+        clearTimeout(setupTimer);
         isInitializingSession = false;
         if (!isReconnect) {
             sendToRenderer('session-initializing', false);
         }
-        return null;
     }
 }
 
@@ -802,6 +849,10 @@ async function attemptReconnect() {
     // Wait before attempting
     await new Promise(resolve => setTimeout(resolve, RECONNECT_DELAY));
 
+    if (!sessionParams) {
+        return false;
+    }
+
     try {
         const session = await initializeGeminiSession(
             sessionParams.apiKey,
@@ -810,6 +861,11 @@ async function attemptReconnect() {
             sessionParams.language,
             true // isReconnect
         );
+
+        if (session && !sessionParams) {
+            session.close();
+            return false;
+        }
 
         if (session && global.geminiSessionRef) {
             global.geminiSessionRef.current = session;
@@ -1091,18 +1147,19 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         const session = await initializeGeminiSession(apiKey, customPrompt, profile, language);
         if (session) {
             geminiSessionRef.current = session;
-            return true;
+            return { success: true };
         }
-        return false;
+        sessionParams = null;
+        return { success: false, error: lastSessionError || 'Could not start Gemini Live session' };
     });
 
     ipcMain.handle('initialize-local', async (event, localLlmModel, whisperModel, profile, customPrompt) => {
         currentProviderMode = 'local';
-        const success = await getLocalAi().initializeLocalSession(localLlmModel, whisperModel, profile, customPrompt);
-        if (!success) {
+        const result = await getLocalAi().initializeLocalSession(localLlmModel, whisperModel, profile, customPrompt);
+        if (!result.success) {
             currentProviderMode = 'byok';
         }
-        return success;
+        return result;
     });
 
     ipcMain.handle('cancel-local-initialization', async () => {
@@ -1321,6 +1378,10 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             if (hasGroqKey()) {
                 groqRequestStartedForTurn = true;
                 sendToGroq(text.trim());
+            } else {
+                // Gemini Live sends no input transcription for typed text, so record it
+                // here for the history entry saved on generationComplete.
+                currentTranscription += (currentTranscription.trim() ? '\n' : '') + text.trim();
             }
 
             await geminiSessionRef.current.sendRealtimeInput({ text: text.trim() });

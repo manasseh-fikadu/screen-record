@@ -10,6 +10,8 @@ const PROVIDERS = {
         label: 'Claude',
         command: 'claude',
         defaultModel: 'sonnet',
+        // Measured: turns 2 and 3 of a fresh claude process start 1-2 s slower than later turns, so burn them before the interview.
+        warmupTurns: 3,
         installHint: 'Install Claude Code (https://claude.com/claude-code) and sign in with your Claude account.',
         loginHint: 'Run `claude` in a terminal and sign in with your Claude account.',
     },
@@ -17,6 +19,7 @@ const PROVIDERS = {
         label: 'ChatGPT',
         command: 'codex',
         defaultModel: 'gpt-5.6-terra',
+        warmupTurns: 1,
         installHint: 'Install the Codex CLI (npm install -g @openai/codex) and sign in with ChatGPT.',
         loginHint: 'Run `codex login` in a terminal and sign in with ChatGPT.',
     },
@@ -118,10 +121,10 @@ function getChildEnvironment(cliPath, command) {
     return environment;
 }
 
-function spawnCli(cliPath, args, command) {
+function spawnCli(cliPath, args, command, extraEnvironment = {}) {
     return spawn(cliPath, args, {
         cwd: os.tmpdir(),
-        env: getChildEnvironment(cliPath, command),
+        env: { ...getChildEnvironment(cliPath, command), ...extraEnvironment },
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: process.platform === 'win32' && cliPath.toLowerCase().endsWith('.cmd'),
         windowsHide: true,
@@ -173,6 +176,322 @@ function makeTempDirectory() {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'cheating-daddy-'));
 }
 
+const WARMUP_PROMPT = 'Session check. Reply with only the word: ready';
+
+class TurnTracker {
+    constructor(label) {
+        this.label = label;
+        this.current = null;
+    }
+
+    begin(onText) {
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.fail(new Error(`${this.label} did not answer within ${RESPONSE_TIMEOUT_MS / 1000} seconds`));
+            }, RESPONSE_TIMEOUT_MS);
+            this.current = { onText, resolve, reject, timer, text: '', cancelled: false };
+        });
+    }
+
+    append(delta) {
+        if (!this.current || this.current.cancelled) return;
+        this.current.text += delta;
+        this.current.onText(this.current.text);
+    }
+
+    replace(text) {
+        if (!this.current || this.current.cancelled) return;
+        this.current.text = text;
+        this.current.onText(text);
+    }
+
+    finish(cancelled = false) {
+        const turn = this.current;
+        if (!turn) return;
+        this.current = null;
+        clearTimeout(turn.timer);
+        turn.resolve(cancelled || turn.cancelled ? null : turn.text);
+    }
+
+    fail(error) {
+        const turn = this.current;
+        if (!turn) return;
+        this.current = null;
+        clearTimeout(turn.timer);
+        if (turn.cancelled) turn.resolve(null);
+        else turn.reject(error);
+    }
+}
+
+// One long-lived `claude -p` conversation per app session: later turns skip CLI startup and reuse the prompt cache.
+class ClaudeSession {
+    constructor(responder, systemPrompt) {
+        this.responder = responder;
+        this.tempDirectory = makeTempDirectory();
+        const systemPromptPath = path.join(this.tempDirectory, 'system-prompt.txt');
+        fs.writeFileSync(systemPromptPath, systemPrompt || 'You are a helpful assistant.');
+
+        const args = [
+            '-p',
+            '--safe-mode',
+            '--tools',
+            '',
+            '--strict-mcp-config',
+            '--no-session-persistence',
+            '--effort',
+            'low',
+            '--system-prompt-file',
+            systemPromptPath,
+            '--input-format',
+            'stream-json',
+            '--output-format',
+            'stream-json',
+            '--include-partial-messages',
+            '--verbose',
+        ];
+        if (responder.model) args.push('--model', responder.model);
+
+        this.turns = new TurnTracker(responder.label);
+        this.alive = true;
+        this.stderr = '';
+        this.child = spawnCli(responder.cliPath, args, 'claude', { MAX_THINKING_TOKENS: '0' });
+        this.child.stderr.setEncoding('utf8');
+        this.child.stderr.on('data', chunk => (this.stderr = (this.stderr + chunk).slice(-4000)));
+        this.child.stdin.on('error', () => {});
+        readJsonLines(this.child.stdout, event => this._onEvent(event));
+        this.child.on('error', error => this._onExit(new Error(`Could not run claude: ${error.message}`)));
+        this.child.on('close', code => this._onExit(new Error(this.stderr.trim().split('\n').pop() || `claude exited with code ${code}`)));
+    }
+
+    ask({ text, imageBase64, onText }) {
+        if (!this.alive) return Promise.reject(new Error('Claude session ended'));
+        const pending = this.turns.begin(onText);
+        const content = [];
+        if (imageBase64) {
+            content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } });
+        }
+        content.push({ type: 'text', text });
+        this.child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+        return pending;
+    }
+
+    interrupt() {
+        if (!this.turns.current || !this.alive) return;
+        this.turns.current.cancelled = true;
+        this.child.stdin.write(
+            JSON.stringify({ type: 'control_request', request_id: `interrupt-${Date.now()}`, request: { subtype: 'interrupt' } }) + '\n'
+        );
+    }
+
+    close() {
+        this.alive = false;
+        this.child.stdin.end();
+        this.child.kill();
+        fs.rmSync(this.tempDirectory, { recursive: true, force: true });
+    }
+
+    _onEvent(event) {
+        if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
+            this.turns.append(event.event.delta.text);
+        } else if (event.type === 'result') {
+            if (event.subtype === 'success' && !event.is_error) {
+                if (typeof event.result === 'string' && event.result.trim() && event.result !== this.turns.current?.text) {
+                    this.turns.replace(event.result);
+                }
+                this.turns.finish();
+            } else if (this.turns.current?.cancelled) {
+                this.turns.finish(true);
+            } else {
+                const message = (typeof event.result === 'string' && event.result) || (event.errors || []).join(' ') || 'Claude could not answer';
+                this.turns.fail(
+                    new Error(/log ?in|authenticat|credential/i.test(message) ? `${message} ${this.responder.provider.loginHint}` : message)
+                );
+            }
+        }
+    }
+
+    _onExit(error) {
+        if (!this.alive && !this.turns.current) return;
+        this.alive = false;
+        this.turns.fail(
+            /log ?in|authenticat|credential/i.test(error.message) ? new Error(`${error.message} ${this.responder.provider.loginHint}`) : error
+        );
+    }
+}
+
+// One long-lived `codex app-server` thread per app session; unlike `codex exec` it streams answer deltas.
+class CodexSession {
+    constructor(responder, systemPrompt) {
+        this.responder = responder;
+        this.systemPrompt = systemPrompt || 'You are a helpful assistant.';
+        this.tempDirectory = makeTempDirectory();
+        this.turns = new TurnTracker(responder.label);
+        this.requests = new Map();
+        this.nextId = 0;
+        this.alive = true;
+        this.stderr = '';
+        this.threadId = null;
+        this.turnId = null;
+        this.agentItems = new Map();
+
+        const args = [
+            'app-server',
+            '--disable',
+            'shell_tool',
+            '--disable',
+            'apps',
+            '--disable',
+            'hooks',
+            '--disable',
+            'multi_agent',
+            '--disable',
+            'remote_plugin',
+            '-c',
+            'web_search="disabled"',
+            '-c',
+            'shell_environment_policy.inherit="none"',
+            '-c',
+            'mcp_servers={}',
+        ];
+        this.child = spawnCli(responder.cliPath, args, 'codex');
+        this.child.stderr.setEncoding('utf8');
+        this.child.stderr.on('data', chunk => (this.stderr = (this.stderr + chunk).slice(-4000)));
+        this.child.stdin.on('error', () => {});
+        readJsonLines(this.child.stdout, message => this._onMessage(message));
+        this.child.on('error', error => this._onExit(new Error(`Could not run codex: ${error.message}`)));
+        this.child.on('close', code => this._onExit(new Error(`codex app-server exited with code ${code}`)));
+        this.ready = this._start();
+        this.ready.catch(() => {});
+    }
+
+    async _start() {
+        await this._request('initialize', { clientInfo: { name: 'cheating-daddy', version: '1' } });
+        this._send({ method: 'initialized' });
+        const result = await this._request('thread/start', {
+            cwd: this.tempDirectory,
+            approvalPolicy: 'never',
+            sandbox: 'read-only',
+            ephemeral: true,
+            model: this.responder.model || null,
+            developerInstructions: `${this.systemPrompt}\n\nAnswer directly in your reply. Do not run commands, read files or use any tools.`,
+        });
+        this.threadId = result.thread.id;
+    }
+
+    async ask({ text, imageBase64, onText }) {
+        await this.ready;
+        if (!this.alive) throw new Error('Codex session ended');
+        const input = [{ type: 'text', text }];
+        if (imageBase64) {
+            const imagePath = path.join(this.tempDirectory, `screen-${Date.now()}.jpg`);
+            fs.writeFileSync(imagePath, Buffer.from(imageBase64, 'base64'), { mode: 0o600 });
+            input.push({ type: 'localImage', path: imagePath });
+        }
+        this.agentItems = new Map();
+        const pending = this.turns.begin(onText);
+        try {
+            const result = await this._request('turn/start', { threadId: this.threadId, input, effort: 'low' });
+            this.turnId = result.turn?.id || this.turnId;
+            if (this.turns.current?.cancelled) this.interrupt();
+        } catch (error) {
+            this.turns.fail(error);
+        }
+        return pending;
+    }
+
+    interrupt() {
+        if (!this.turns.current || !this.alive) return;
+        this.turns.current.cancelled = true;
+        if (this.turnId) {
+            this._request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }).catch(() => {});
+        }
+    }
+
+    close() {
+        this.alive = false;
+        this.child.stdin.end();
+        this.child.kill();
+        fs.rmSync(this.tempDirectory, { recursive: true, force: true });
+    }
+
+    _send(message) {
+        this.child.stdin.write(JSON.stringify(message) + '\n');
+    }
+
+    _request(method, params) {
+        if (!this.alive) return Promise.reject(new Error('Codex session ended'));
+        const id = ++this.nextId;
+        return new Promise((resolve, reject) => {
+            this.requests.set(id, { resolve, reject });
+            this._send({ method, id, params });
+        });
+    }
+
+    _agentText() {
+        return [...this.agentItems.values()].filter(Boolean).join('\n\n');
+    }
+
+    _onMessage(message) {
+        if (message.id !== undefined && this.requests.has(message.id) && !message.method) {
+            const { resolve, reject } = this.requests.get(message.id);
+            this.requests.delete(message.id);
+            if (message.error) reject(new Error(message.error.message || 'Codex request failed'));
+            else resolve(message.result);
+            return;
+        }
+
+        const params = message.params || {};
+        switch (message.method) {
+            case 'turn/started':
+                this.turnId = params.turn?.id || this.turnId;
+                break;
+            case 'item/agentMessage/delta':
+                this.agentItems.set(params.itemId, (this.agentItems.get(params.itemId) || '') + params.delta);
+                this.turns.replace(this._agentText());
+                break;
+            case 'item/completed':
+                if (params.item?.type === 'agentMessage' && typeof params.item.text === 'string') {
+                    this.agentItems.set(params.item.id, params.item.text);
+                    this.turns.replace(this._agentText());
+                }
+                break;
+            case 'error':
+                if (!params.willRetry) this.lastError = params.error?.message;
+                break;
+            case 'turn/completed': {
+                const turn = params.turn || {};
+                if (turn.status === 'completed') this.turns.finish();
+                else if (turn.status === 'interrupted') this.turns.finish(true);
+                else {
+                    const errorMessage = turn.error?.message || this.lastError || 'Codex could not answer';
+                    this.turns.fail(
+                        new Error(
+                            /log ?in|sign in|refresh|auth/i.test(errorMessage) ? `${errorMessage} ${this.responder.provider.loginHint}` : errorMessage
+                        )
+                    );
+                }
+                this.lastError = null;
+                break;
+            }
+            default:
+                if (message.method && message.id !== undefined) {
+                    // The server asked us something (approvals); with tools disabled the safe answer is always no.
+                    this._send({ id: message.id, result: { decision: 'decline' } });
+                }
+        }
+    }
+
+    _onExit(error) {
+        if (!this.alive && !this.turns.current && !this.requests.size) return;
+        this.alive = false;
+        const lastLine = this.stderr.trim().split('\n').filter(Boolean).pop();
+        const exitError = lastLine ? new Error(lastLine.replace(/\x1b\[[0-9;]*m/g, '')) : error;
+        for (const { reject } of this.requests.values()) reject(exitError);
+        this.requests.clear();
+        this.turns.fail(exitError);
+    }
+}
+
 class SubscriptionResponder {
     constructor(providerId, cliPath, model) {
         this.providerId = providerId;
@@ -180,181 +499,66 @@ class SubscriptionResponder {
         this.cliPath = cliPath;
         this.model = model || this.provider.defaultModel;
         this.label = this.provider.label;
-        this.children = new Set();
+        this.systemPrompt = null;
+        this.session = null;
+        this.sessionHasContext = false;
         this.closed = false;
+        this.backgroundWarmup = null;
+        this.waitingForWarmup = null;
     }
 
-    respond({ systemPrompt, history, text, imageBase64, onText }) {
-        if (this.closed) return Promise.reject(new Error('Session closed'));
-        const tempDirectory = makeTempDirectory();
-        const run = this.providerId === 'claude' ? this._runClaude : this._runCodex;
-        return run.call(this, { systemPrompt, history, text, imageBase64, onText, tempDirectory }).finally(() => {
-            fs.rmSync(tempDirectory, { recursive: true, force: true });
-        });
+    _openSession() {
+        const Session = this.providerId === 'claude' ? ClaudeSession : CodexSession;
+        this.session = new Session(this, this.systemPrompt);
+        this.sessionHasContext = false;
+        return this.session;
+    }
+
+    // Starts the CLI and runs one tiny turn so the first real question skips startup, connection setup and a cold cache.
+    async prepare(systemPrompt) {
+        this.systemPrompt = systemPrompt;
+        const session = this._openSession();
+        await session.ask({ text: WARMUP_PROMPT, onText: () => {} });
+        const run = { stopped: false };
+        const keepWarming = () => !run.stopped && !this.closed && this.session === session && session.alive;
+        run.done = (async () => {
+            for (let turn = 1; turn < this.provider.warmupTurns && keepWarming(); turn++) {
+                await session.ask({ text: WARMUP_PROMPT, onText: () => {} });
+            }
+        })().catch(() => {});
+        this.backgroundWarmup = run;
+    }
+
+    async respond({ systemPrompt, history, text, imageBase64, onText }) {
+        if (this.closed) throw new Error('Session closed');
+        if (this.backgroundWarmup) {
+            const run = this.backgroundWarmup;
+            this.backgroundWarmup = null;
+            run.stopped = true;
+            this.session?.interrupt();
+            const waiting = { cancelled: false };
+            this.waitingForWarmup = waiting;
+            await run.done;
+            this.waitingForWarmup = null;
+            if (waiting.cancelled) return null;
+        }
+        if (!this.systemPrompt) this.systemPrompt = systemPrompt;
+        if (!this.session || !this.session.alive) this._openSession();
+        const prompt = this.sessionHasContext ? text : buildPrompt(history, text);
+        const answer = await this.session.ask({ text: prompt, imageBase64, onText });
+        this.sessionHasContext = true;
+        return answer;
+    }
+
+    cancelCurrent() {
+        if (this.waitingForWarmup) this.waitingForWarmup.cancelled = true;
+        this.session?.interrupt();
     }
 
     cancelAll() {
         this.closed = true;
-        for (const child of this.children) {
-            child.kill();
-        }
-        this.children.clear();
-    }
-
-    _track(child, reject) {
-        this.children.add(child);
-        const timer = setTimeout(() => {
-            child.kill();
-            reject(new Error(`${this.label} did not answer within ${RESPONSE_TIMEOUT_MS / 1000} seconds`));
-        }, RESPONSE_TIMEOUT_MS);
-        child.on('close', () => {
-            clearTimeout(timer);
-            this.children.delete(child);
-        });
-        child.on('error', error => {
-            clearTimeout(timer);
-            this.children.delete(child);
-            reject(new Error(`Could not run ${this.provider.command}: ${error.message}`));
-        });
-    }
-
-    _runClaude({ systemPrompt, history, text, imageBase64, onText, tempDirectory }) {
-        return new Promise((resolve, reject) => {
-            const systemPromptPath = path.join(tempDirectory, 'system-prompt.txt');
-            fs.writeFileSync(systemPromptPath, systemPrompt || 'You are a helpful assistant.');
-
-            const args = [
-                '-p',
-                '--safe-mode',
-                '--tools',
-                '',
-                '--strict-mcp-config',
-                '--no-session-persistence',
-                '--effort',
-                'low',
-                '--system-prompt-file',
-                systemPromptPath,
-                '--input-format',
-                'stream-json',
-                '--output-format',
-                'stream-json',
-                '--include-partial-messages',
-                '--verbose',
-            ];
-            if (this.model) args.push('--model', this.model);
-
-            const child = spawnCli(this.cliPath, args, this.provider.command);
-            this._track(child, reject);
-
-            let fullText = '';
-            let result = null;
-            let stderr = '';
-            child.stderr.setEncoding('utf8');
-            child.stderr.on('data', chunk => (stderr += chunk));
-
-            readJsonLines(child.stdout, event => {
-                if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
-                    fullText += event.event.delta.text;
-                    onText(fullText);
-                } else if (event.type === 'result') {
-                    result = event;
-                }
-            });
-
-            child.on('close', code => {
-                if (result && !result.is_error && result.subtype === 'success') {
-                    const finalText = typeof result.result === 'string' && result.result.trim() ? result.result : fullText;
-                    if (finalText !== fullText) onText(finalText);
-                    resolve(finalText);
-                    return;
-                }
-                const message = (result && typeof result.result === 'string' && result.result) || stderr.trim() || `claude exited with code ${code}`;
-                reject(new Error(/log ?in|authenticat|credential/i.test(message) ? `${message} ${this.provider.loginHint}` : message));
-            });
-
-            const content = [];
-            if (imageBase64) {
-                content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } });
-            }
-            content.push({ type: 'text', text: buildPrompt(history, text) });
-            child.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
-        });
-    }
-
-    _runCodex({ systemPrompt, history, text, imageBase64, onText, tempDirectory }) {
-        return new Promise((resolve, reject) => {
-            const args = [
-                'exec',
-                '--json',
-                '--ephemeral',
-                '--skip-git-repo-check',
-                '--ignore-user-config',
-                '--ignore-rules',
-                '--disable',
-                'shell_tool',
-                '--disable',
-                'apps',
-                '--disable',
-                'hooks',
-                '--disable',
-                'multi_agent',
-                '--disable',
-                'remote_plugin',
-                '-c',
-                'web_search="disabled"',
-                '-c',
-                'shell_environment_policy.inherit="none"',
-                '--sandbox',
-                'read-only',
-                '-C',
-                tempDirectory,
-                '-c',
-                'model_reasoning_effort="low"',
-            ];
-            if (this.model) args.push('-m', this.model);
-            if (imageBase64) {
-                const imagePath = path.join(tempDirectory, 'screen.jpg');
-                fs.writeFileSync(imagePath, Buffer.from(imageBase64, 'base64'));
-                args.push(`--image=${imagePath}`);
-            }
-            args.push('-');
-
-            const child = spawnCli(this.cliPath, args, this.provider.command);
-            this._track(child, reject);
-
-            let fullText = '';
-            let failure = '';
-            let stderr = '';
-            child.stderr.setEncoding('utf8');
-            child.stderr.on('data', chunk => (stderr += chunk));
-
-            readJsonLines(child.stdout, event => {
-                if (event.type === 'item.completed' && event.item?.type === 'agent_message' && event.item.text) {
-                    fullText = event.item.text;
-                    onText(fullText);
-                } else if (event.type === 'turn.failed') {
-                    failure = event.error?.message || 'Codex turn failed';
-                } else if (event.type === 'error' && !failure) {
-                    failure = event.message || '';
-                }
-            });
-
-            child.on('close', code => {
-                if (!failure && code === 0 && fullText.trim()) {
-                    resolve(fullText);
-                    return;
-                }
-                const lastStderrLine = stderr.trim().split('\n').filter(Boolean).pop() || '';
-                const message = failure || lastStderrLine || `codex exited with code ${code}`;
-                reject(new Error(/log ?in|sign in|refresh|auth/i.test(message) ? `${message} ${this.provider.loginHint}` : message));
-            });
-
-            const instructions = [
-                systemPrompt || 'You are a helpful assistant.',
-                'Answer directly in your reply. Do not run commands, read files or use any tools.',
-            ].join('\n\n');
-            child.stdin.end(`<instructions>\n${instructions}\n</instructions>\n\n${buildPrompt(history, text)}\n`);
-        });
+        this.session?.close();
+        this.session = null;
     }
 }
 

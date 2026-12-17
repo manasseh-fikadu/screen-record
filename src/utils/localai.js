@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { getSystemPrompt } = require('./prompts');
 const { sendToRenderer, initializeNewSession, saveConversationTurn } = require('./gemini');
@@ -35,14 +36,16 @@ let speechBuffers = [];
 let silenceFrameCount = 0;
 let speechFrameCount = 0;
 
-const VAD_MODES = {
-    NORMAL: { energyThreshold: 0.01, speechFramesRequired: 3, silenceFramesRequired: 30 },
-    LOW_BITRATE: { energyThreshold: 0.008, speechFramesRequired: 4, silenceFramesRequired: 35 },
-    AGGRESSIVE: { energyThreshold: 0.015, speechFramesRequired: 2, silenceFramesRequired: 20 },
-    VERY_AGGRESSIVE: { energyThreshold: 0.02, speechFramesRequired: 2, silenceFramesRequired: 15 },
-};
+// Frames are 100 ms. Answering after 0.5 s of silence (not 1.5 s) is what makes replies feel instant; when the speaker
+// resumes within CONTINUATION_WINDOW_MS while that answer is still in progress, it is cancelled and the audio re-transcribed whole.
+const VAD = { energyThreshold: 0.02, speechFramesRequired: 2, silenceFramesRequired: 5, preRollFrames: 3 };
+const CONTINUATION_WINDOW_MS = 1500;
 
-let vadConfig = VAD_MODES.VERY_AGGRESSIVE;
+let preRollBuffers = [];
+let lastUtterance = null;
+let pendingReplaceSlot = false;
+let utteranceCounter = 0;
+let activeAnswer = null;
 let resampleRemainder = Buffer.alloc(0);
 
 function resample24kTo16k(inputBuffer) {
@@ -82,37 +85,69 @@ function calculateRms(pcm16Buffer) {
 }
 
 function processVad(pcm16kBuffer) {
-    const rms = calculateRms(pcm16kBuffer);
-    const isVoice = rms > vadConfig.energyThreshold;
-
-    if (isVoice) {
-        speechFrameCount += 1;
-        silenceFrameCount = 0;
-
-        if (!isSpeaking && speechFrameCount >= vadConfig.speechFramesRequired) {
-            isSpeaking = true;
-            speechBuffers = [];
-            console.log('[LocalAI] Speech started (RMS:', rms.toFixed(4), ')');
-            sendToRenderer('update-status', 'Listening... (speech detected)');
-        }
-    } else {
-        silenceFrameCount += 1;
-        speechFrameCount = 0;
-
-        if (isSpeaking && silenceFrameCount >= vadConfig.silenceFramesRequired) {
-            isSpeaking = false;
-            const audioData = Buffer.concat(speechBuffers);
-            speechBuffers = [];
-            console.log('[LocalAI] Speech ended, accumulated', audioData.length, 'bytes');
-            sendToRenderer('update-status', 'Transcribing...');
-            handleSpeechEnd(audioData);
-            return;
-        }
-    }
+    const frame = Buffer.from(pcm16kBuffer);
+    const isVoice = calculateRms(frame) > VAD.energyThreshold;
 
     if (isSpeaking) {
-        speechBuffers.push(Buffer.from(pcm16kBuffer));
+        speechBuffers.push(frame);
+        silenceFrameCount = isVoice ? 0 : silenceFrameCount + 1;
+        if (silenceFrameCount >= VAD.silenceFramesRequired) {
+            endUtterance();
+        }
+        return;
     }
+
+    preRollBuffers.push(frame);
+    if (preRollBuffers.length > VAD.preRollFrames) {
+        preRollBuffers.shift();
+    }
+    speechFrameCount = isVoice ? speechFrameCount + 1 : 0;
+    if (speechFrameCount >= VAD.speechFramesRequired) {
+        startUtterance();
+    }
+}
+
+function startUtterance() {
+    isSpeaking = true;
+    silenceFrameCount = 0;
+    speechFrameCount = 0;
+
+    const previous = lastUtterance;
+    if (previous && !previous.superseded && !previous.answered && Date.now() - previous.endedAt <= CONTINUATION_WINDOW_MS) {
+        previous.superseded = true;
+        pendingReplaceSlot = previous.emitted || previous.replaceSlot;
+        if (activeAnswer?.utterance === previous) {
+            activeAnswer.cancel();
+        }
+        speechBuffers = [previous.audio, ...preRollBuffers];
+        console.log('[LocalAI] Speech resumed, merging with the previous utterance');
+    } else {
+        pendingReplaceSlot = false;
+        speechBuffers = [...preRollBuffers];
+        console.log('[LocalAI] Speech started');
+    }
+    preRollBuffers = [];
+    sendToRenderer('update-status', 'Listening... (speech detected)');
+}
+
+function endUtterance() {
+    isSpeaking = false;
+    silenceFrameCount = 0;
+    const utterance = {
+        id: ++utteranceCounter,
+        audio: Buffer.concat(speechBuffers),
+        endedAt: Date.now(),
+        superseded: false,
+        emitted: false,
+        answered: false,
+        replaceSlot: pendingReplaceSlot,
+    };
+    speechBuffers = [];
+    pendingReplaceSlot = false;
+    lastUtterance = utterance;
+    console.log('[LocalAI] Speech ended, accumulated', utterance.audio.length, 'bytes');
+    sendToRenderer('update-status', 'Transcribing...');
+    handleSpeechEnd(utterance);
 }
 
 function createWavBuffer(pcm16Buffer) {
@@ -146,6 +181,8 @@ async function transcribeAudio(pcm16kBuffer) {
     formData.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'speech.wav');
     formData.append('response_format', 'json');
     formData.append('temperature', '0.0');
+    // No temperature fallback: on unclear audio whisper would otherwise re-decode the clip up to five times.
+    formData.append('temperature_inc', '0.0');
     formData.append('language', 'en');
 
     const response = await fetch(`${whisperBaseUrl}/inference`, {
@@ -163,10 +200,10 @@ async function transcribeAudio(pcm16kBuffer) {
     return text;
 }
 
-async function handleSpeechEnd(audioData) {
-    if (!isLocalActive) return;
+async function handleSpeechEnd(utterance) {
+    if (!isLocalActive || utterance.superseded) return;
 
-    if (audioData.length < 16000) {
+    if (utterance.audio.length < 16000) {
         console.log('[LocalAI] Audio too short, skipping');
         sendToRenderer('update-status', 'Listening...');
         return;
@@ -174,12 +211,14 @@ async function handleSpeechEnd(audioData) {
 
     let transcription;
     try {
-        transcription = await transcribeAudio(audioData);
+        transcription = await transcribeAudio(utterance.audio);
     } catch (error) {
         console.error('[LocalAI] Transcription error:', error);
-        if (isLocalActive) sendToRenderer('update-status', 'Transcription error: ' + error.message);
+        if (isLocalActive && !utterance.superseded) sendToRenderer('update-status', 'Transcription error: ' + error.message);
         return;
     }
+    utterance.transcribedAt = Date.now();
+    if (utterance.superseded) return;
 
     // Whisper labels non-speech as "[BLANK_AUDIO]", "(music)" and similar.
     if (!transcription || transcription.length < 2 || /^[[(][^\])]*[\])]$/.test(transcription)) {
@@ -191,10 +230,15 @@ async function handleSpeechEnd(audioData) {
     if (transcriptionResponseHandler) {
         sendToRenderer('update-status', 'Generating response...');
         await Promise.resolve(transcriptionResponseHandler(transcription)).catch(error => console.error('[LocalAI] Response error:', error));
+        utterance.answered = true;
         return;
     }
 
-    await answer(transcription).catch(() => {});
+    await answer(transcription, null, utterance).catch(() => {});
+}
+
+function warmUpWhisper() {
+    transcribeAudio(Buffer.alloc(16000)).catch(error => console.warn('[LocalAI] Whisper warm-up failed:', error.message));
 }
 
 async function readStreamingResponse(response, onText) {
@@ -225,13 +269,14 @@ async function readStreamingResponse(response, onText) {
     return fullText;
 }
 
-async function requestLlama(messages, onText) {
+async function requestLlama(messages, onText, signal) {
     if (!llamaBaseUrl) {
         throw new Error('Llama server is not running');
     }
 
     const response = await fetch(`${llamaBaseUrl}/v1/chat/completions`, {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             model: 'local',
@@ -256,7 +301,7 @@ function getProviderLabel() {
     return responder ? responder.label : 'Local AI';
 }
 
-function generateResponse(text, imageBase64, onText) {
+function generateResponse(text, imageBase64, onText, signal) {
     const earlierMessages = localConversationHistory.slice(0, -1);
 
     if (responder) {
@@ -273,59 +318,106 @@ function generateResponse(text, imageBase64, onText) {
           }
         : { role: 'user', content: text };
     const messages = [{ role: 'system', content: currentSystemPrompt || 'You are a helpful assistant.' }, ...earlierMessages, userMessage];
-    return requestLlama(messages, onText);
+    return requestLlama(messages, onText, signal).catch(error => {
+        if (signal.aborted) return null;
+        throw error;
+    });
+}
+
+function logLatency(label, utterance, requestedAt, firstTokenAt, doneAt) {
+    const parts = [];
+    if (utterance?.transcribedAt) {
+        parts.push(`transcription ${utterance.transcribedAt - utterance.endedAt} ms`);
+    }
+    parts.push(`first token ${firstTokenAt ? `${firstTokenAt - requestedAt} ms` : 'none'}`);
+    if (utterance && firstTokenAt) {
+        parts.push(`end of speech to first token ${firstTokenAt - utterance.endedAt} ms`);
+    }
+    parts.push(`full answer ${doneAt - requestedAt} ms`);
+    console.log(`[Latency] ${label}: ${parts.join(', ')}`);
 }
 
 // Answers run one at a time so two streamed responses never write into the same response slot.
-function answer(text, imageBase64 = null) {
+function answer(text, imageBase64 = null, utterance = null) {
     const generation = sessionGeneration;
-    const run = responseQueue.then(() => answerNow(text.trim(), imageBase64, generation));
+    const run = responseQueue.then(() => answerNow(text.trim(), imageBase64, generation, utterance));
     responseQueue = run.catch(() => {});
     return run;
 }
 
-async function answerNow(text, imageBase64, generation) {
-    const isCurrent = () => isLocalActive && generation === sessionGeneration;
-    if (!isCurrent()) {
+async function answerNow(text, imageBase64, generation, utterance) {
+    if (!isLocalActive || generation !== sessionGeneration) {
         throw new Error('No active session');
     }
+    if (utterance?.superseded) {
+        return null;
+    }
+    const isCurrent = () => isLocalActive && generation === sessionGeneration && !utterance?.superseded;
 
-    localConversationHistory.push({ role: 'user', content: text });
+    const userEntry = { role: 'user', content: text };
+    localConversationHistory.push(userEntry);
     if (localConversationHistory.length > 20) {
         localConversationHistory = localConversationHistory.slice(-20);
     }
 
     const label = getProviderLabel();
+    const abortController = new AbortController();
+    const thisAnswer = {
+        utterance,
+        cancel: () => {
+            abortController.abort();
+            responder?.cancelCurrent();
+        },
+    };
+    activeAnswer = thisAnswer;
+    const requestedAt = Date.now();
+    let firstTokenAt = 0;
+
     try {
         sendToRenderer('update-status', imageBase64 ? 'Analyzing image...' : 'Generating response...');
 
         let isFirst = true;
-        const fullText = await generateResponse(text, imageBase64, partial => {
-            if (!isCurrent()) return;
-            sendToRenderer(isFirst ? 'new-response' : 'update-response', partial);
-            isFirst = false;
-        });
+        const fullText = await generateResponse(
+            text,
+            imageBase64,
+            partial => {
+                if (!isCurrent()) return;
+                if (!firstTokenAt) firstTokenAt = Date.now();
+                const replacePrevious = isFirst && utterance?.replaceSlot;
+                sendToRenderer(isFirst && !replacePrevious ? 'new-response' : 'update-response', partial);
+                if (utterance) utterance.emitted = true;
+                isFirst = false;
+            },
+            abortController.signal
+        );
 
-        if (!isCurrent()) {
-            return fullText;
+        if (fullText === null || !isCurrent()) {
+            localConversationHistory = localConversationHistory.filter(entry => entry !== userEntry);
+            console.log(`[LocalAI] ${label} answer cancelled`);
+            return null;
         }
+
+        logLatency(label, utterance, requestedAt, firstTokenAt, Date.now());
+        if (utterance) utterance.answered = true;
 
         if (fullText.trim()) {
             localConversationHistory.push({ role: 'assistant', content: fullText.trim() });
             saveConversationTurn(text, fullText);
         }
 
-        console.log(`[LocalAI] ${label} response completed`);
         sendToRenderer('update-status', 'Listening...');
         return fullText;
     } catch (error) {
         if (!isCurrent()) {
-            return '';
+            localConversationHistory = localConversationHistory.filter(entry => entry !== userEntry);
+            return null;
         }
         console.error(`[LocalAI] ${label} error:`, error);
         sendToRenderer('update-status', `${label} error: ${error.message}`);
         error.reported = true;
         throw error;
+    } finally {
+        if (activeAnswer === thisAnswer) activeAnswer = null;
     }
 }
 
@@ -438,11 +530,12 @@ async function startWhisperServer(executablePath, modelPath) {
     whisperBaseUrl = `http://127.0.0.1:${port}`;
     whisperProcess = startNativeServer({
         executablePath,
-        arguments: ['-m', modelPath, '--host', '127.0.0.1', '--port', String(port)],
+        arguments: ['-m', modelPath, '--host', '127.0.0.1', '--port', String(port), '-t', String(Math.min(8, Math.max(4, os.cpus().length - 2)))],
         name: 'Whisper',
     });
 
     await waitForServer(`${whisperBaseUrl}/`, whisperProcess, 120000);
+    warmUpWhisper();
 }
 
 async function startLlamaServer(executablePath, modelPath, projectorPath) {
@@ -543,7 +636,11 @@ async function initializeSubscriptionSession(provider, model, whisperModel, prof
         initializationController = new AbortController();
         llamaCacheSnapshot = getDirectoryEntries(path.join(getModelsDirectory(), 'llama'));
         const subscriptionResponder = await createSubscriptionResponder(provider, model);
+        responder = subscriptionResponder;
         currentSystemPrompt = getSystemPrompt(profile, customPrompt, false);
+        sendToRenderer('update-status', `Warming up ${subscriptionResponder.label}...`);
+        const warmUp = subscriptionResponder.prepare(currentSystemPrompt);
+        warmUp.catch(() => {});
 
         let transcriptionAvailable = false;
         if (isNativeRuntimeSupported()) {
@@ -556,9 +653,12 @@ async function initializeSubscriptionSession(provider, model, whisperModel, prof
             console.log(`[LocalAI] No Whisper runner for ${process.platform}/${process.arch}; speech will not be transcribed`);
         }
 
+        const warmUpStartedAt = Date.now();
+        await warmUp;
+        console.log(`[LocalAI] ${subscriptionResponder.label} warmed up (${Date.now() - warmUpStartedAt} ms after Whisper was ready)`);
+
         resetSpeechState();
         localConversationHistory = [];
-        responder = subscriptionResponder;
 
         initializeNewSession(profile, customPrompt);
         isLocalActive = true;
@@ -626,6 +726,10 @@ function resetSpeechState() {
     silenceFrameCount = 0;
     speechFrameCount = 0;
     resampleRemainder = Buffer.alloc(0);
+    preRollBuffers = [];
+    lastUtterance = null;
+    pendingReplaceSlot = false;
+    activeAnswer = null;
 }
 
 function processLocalAudio(monoChunk24k) {

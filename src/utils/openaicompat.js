@@ -183,6 +183,10 @@ async function initializeOpenAICompatSession({ baseUrl, apiKey, model }, whisper
     }
 
     config = { baseUrl: normalizedUrl, apiKey: apiKey.trim(), model };
+    // Opens the keep-alive connection now so the first question skips the DNS and TLS handshake.
+    fetch(`${normalizedUrl}/models`, { headers: { Authorization: `Bearer ${config.apiKey}` }, signal: AbortSignal.timeout(10000) })
+        .then(response => response.body?.cancel())
+        .catch(() => {});
     currentSystemPrompt = getSystemPrompt(profile, customPrompt, false);
     conversationHistory = [];
 

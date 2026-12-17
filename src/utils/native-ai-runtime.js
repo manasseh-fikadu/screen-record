@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { Readable, Transform } = require('stream');
@@ -184,7 +185,79 @@ function normalizeWhisperModel(modelName) {
     return legacyModels[modelName] || modelName || 'tiny.en';
 }
 
+const GGML_MAGIC = Buffer.from('lmgg');
+
+// whisper-server only loads whisper.cpp ggml files, so identify them by their header, not their name.
+function isWhisperModelFile(filePath) {
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
+    let fileHandle;
+    try {
+        const stats = fs.statSync(filePath);
+        if (!stats.isFile() || stats.size < 1024 * 1024) return false;
+        fileHandle = fs.openSync(filePath, 'r');
+        const header = Buffer.alloc(4);
+        fs.readSync(fileHandle, header, 0, 4, 0);
+        return header.equals(GGML_MAGIC);
+    } catch {
+        return false;
+    } finally {
+        if (fileHandle !== undefined) fs.closeSync(fileHandle);
+    }
+}
+
+function getLocalWhisperModelRoots() {
+    const home = os.homedir();
+    const roots = [path.join(home, 'Documents', 'superwhisper')];
+    for (const parent of [
+        path.join(home, 'Library', 'Application Support'),
+        path.join(home, 'Library', 'Containers'),
+        path.join(home, 'Library', 'Group Containers'),
+    ]) {
+        try {
+            for (const entry of fs.readdirSync(parent)) {
+                if (/superwhisper/i.test(entry)) roots.push(path.join(parent, entry));
+            }
+        } catch {}
+    }
+    return roots;
+}
+
+// Finds whisper.cpp models downloaded by other apps (Superwhisper on macOS) so they can be reused without downloading.
+function findLocalWhisperModels() {
+    const models = [];
+    const seen = new Set();
+    const visit = (directory, depth) => {
+        if (depth > 7 || models.length >= 50) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(directory, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            const entryPath = path.join(directory, entry.name);
+            if (entry.isDirectory()) {
+                visit(entryPath, depth + 1);
+            } else if ((entry.isFile() || entry.isSymbolicLink()) && /\.bin$/i.test(entry.name) && isWhisperModelFile(entryPath)) {
+                const realPath = fs.realpathSync(entryPath);
+                if (seen.has(realPath)) continue;
+                seen.add(realPath);
+                models.push({ path: entryPath, name: entry.name, sizeBytes: fs.statSync(entryPath).size, source: 'Superwhisper' });
+            }
+        }
+    };
+    for (const root of getLocalWhisperModelRoots()) visit(root, 0);
+    return models;
+}
+
 async function ensureWhisperModel(modelName, onProgress, signal) {
+    if (typeof modelName === 'string' && path.isAbsolute(modelName)) {
+        if (!isWhisperModelFile(modelName)) {
+            throw new Error(`Not a whisper.cpp model file: ${modelName}`);
+        }
+        return modelName;
+    }
+
     const normalizedModel = normalizeWhisperModel(modelName);
     const model = WHISPER_MODELS[normalizedModel];
 
@@ -397,8 +470,10 @@ module.exports = {
     ensureLlamaModel,
     ensureWhisperModel,
     getAvailablePort,
+    findLocalWhisperModels,
     getModelsDirectory,
     isNativeRuntimeSupported,
+    isWhisperModelFile,
     startNativeServer,
     stopNativeServer,
     waitForServer,

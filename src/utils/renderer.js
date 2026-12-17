@@ -188,6 +188,14 @@ async function initializeSubscription(profile = 'interview') {
     return result;
 }
 
+async function listLocalWhisperModels() {
+    return ipcRenderer.invoke('whisper:list-local-models');
+}
+
+async function chooseWhisperModelFile() {
+    return ipcRenderer.invoke('whisper:choose-model-file');
+}
+
 async function cancelLocalInitialization() {
     return ipcRenderer.invoke('cancel-local-initialization');
 }
@@ -1138,6 +1146,8 @@ const cheatingDaddy = {
     initializeCloud,
     initializeLocal,
     initializeSubscription,
+    listLocalWhisperModels,
+    chooseWhisperModelFile,
     cancelLocalInitialization,
     initializeOpenAICompat,
     startCapture,

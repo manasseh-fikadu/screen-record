@@ -1,5 +1,13 @@
 import { html, css, LitElement } from '../../assets/lit-core-2.7.4.min.js';
 
+const BUILT_IN_WHISPER_MODELS = [
+    { value: 'tiny.en', label: 'Tiny English (75 MB, fastest)' },
+    { value: 'base.en', label: 'Base English (142 MB)' },
+    { value: 'small.en', label: 'Small English (466 MB, most accurate)' },
+];
+
+const CHOOSE_WHISPER_FILE = '__choose_whisper_file__';
+
 const SUBSCRIPTION_PROVIDERS = [
     { value: 'claude', label: 'Claude (Pro or Max plan)', cli: 'Claude Code', modelPlaceholder: 'sonnet (default), opus or haiku', signIn: 'claude' },
     { value: 'codex', label: 'ChatGPT (Plus or Pro plan)', cli: 'Codex CLI', modelPlaceholder: 'gpt-5.6-terra (default)', signIn: 'codex login' },
@@ -735,6 +743,8 @@ export class MainView extends LitElement {
         _showLocalHelp: { state: true },
         _subscriptionProvider: { state: true },
         _subscriptionModel: { state: true },
+        _localWhisperModels: { state: true },
+        _whisperError: { state: true },
         _compatBaseUrl: { state: true },
         _compatModel: { state: true },
         _compatKey: { state: true },
@@ -771,6 +781,8 @@ export class MainView extends LitElement {
         this._whisperModel = 'tiny.en';
         this._subscriptionProvider = 'claude';
         this._subscriptionModel = '';
+        this._localWhisperModels = [];
+        this._whisperError = '';
         this._compatBaseUrl = 'https://api.morphllm.com/v1';
         this._compatModel = 'morph-kimik3-fast';
         this._compatKey = '';
@@ -824,6 +836,7 @@ export class MainView extends LitElement {
                 ? prefs.subscriptionProvider
                 : 'claude';
             this._subscriptionModel = prefs.subscriptionModel || '';
+            this._localWhisperModels = (await cheatingDaddy.listLocalWhisperModels?.().catch(() => [])) || [];
             this._compatBaseUrl = prefs.openaiCompatBaseUrl || this._compatBaseUrl;
             this._compatModel = prefs.openaiCompatModel || this._compatModel;
             this._compatHasKey = await cheatingDaddy.storage.hasOpenAICompatApiKey().catch(() => false);
@@ -1083,10 +1096,49 @@ export class MainView extends LitElement {
         this.requestUpdate();
     }
 
-    async _saveWhisperModel(val) {
+    async _saveWhisperModel(val, select = null) {
+        this._whisperError = '';
+        if (val === CHOOSE_WHISPER_FILE) {
+            const result = await cheatingDaddy.chooseWhisperModelFile();
+            if (!result?.path) {
+                this._whisperError = result?.error || '';
+                if (select) select.value = this._whisperModel;
+                this.requestUpdate();
+                return;
+            }
+            val = result.path;
+        }
         this._whisperModel = val;
         await cheatingDaddy.storage.updatePreference('whisperModel', val);
         this.requestUpdate();
+    }
+
+    _renderWhisperSelect() {
+        const isBuiltIn = BUILT_IN_WHISPER_MODELS.some(m => m.value === this._whisperModel);
+        const isDetected = this._localWhisperModels.some(m => m.path === this._whisperModel);
+        const customName = !isBuiltIn && !isDetected && this._whisperModel ? this._whisperModel.split(/[\\/]/).pop() : '';
+        return html`
+            <select .value=${this._whisperModel} @change=${e => this._saveWhisperModel(e.target.value, e.target)}>
+                ${BUILT_IN_WHISPER_MODELS.map(m => html`<option value=${m.value} ?selected=${m.value === this._whisperModel}>${m.label}</option>`)}
+                ${this._localWhisperModels.map(
+                    m =>
+                        html`<option value=${m.path} ?selected=${m.path === this._whisperModel}>
+                            ${m.source}: ${m.name} (${Math.round(m.sizeBytes / 1e6)} MB)
+                        </option>`
+                )}
+                ${customName ? html`<option value=${this._whisperModel} selected>Custom: ${customName}</option>` : ''}
+                <option value=${CHOOSE_WHISPER_FILE}>Choose a model file…</option>
+            </select>
+        `;
+    }
+
+    _whisperHint(defaultHint) {
+        if (this._whisperError) return html`<span class="codex-status-detail error">${this._whisperError}</span>`;
+        if (this.whisperDownloading) return 'Downloading model...';
+        if (this._localWhisperModels.length) {
+            return `${defaultHint} Found ${this._localWhisperModels.length} Superwhisper model${this._localWhisperModels.length === 1 ? '' : 's'}; bigger models are more accurate but slower.`;
+        }
+        return defaultHint;
     }
 
     _handleProfileChange(e) {
@@ -1420,12 +1472,8 @@ export class MainView extends LitElement {
                             <label class="form-label">Whisper Model</label>
                             ${this.whisperDownloading ? html`<div class="whisper-spinner"></div>` : ''}
                         </div>
-                        <select .value=${this._whisperModel} @change=${e => this._saveWhisperModel(e.target.value)}>
-                            <option value="tiny.en" ?selected=${this._whisperModel === 'tiny.en'}>Tiny English (75 MB, fastest)</option>
-                            <option value="base.en" ?selected=${this._whisperModel === 'base.en'}>Base English (142 MB)</option>
-                            <option value="small.en" ?selected=${this._whisperModel === 'small.en'}>Small English (466 MB, most accurate)</option>
-                        </select>
-                        <div class="form-hint">${this.whisperDownloading ? 'Downloading model...' : 'Downloaded automatically on first use'}</div>
+                        ${this._renderWhisperSelect()}
+                        <div class="form-hint">${this._whisperHint('Built-in models download automatically on first use.')}</div>
                     </div>
                 </div>
             </details>
@@ -1517,12 +1565,8 @@ export class MainView extends LitElement {
                     <label class="form-label">Local Whisper Model</label>
                     ${this.whisperDownloading ? html`<div class="whisper-spinner"></div>` : ''}
                 </div>
-                <select .value=${this._whisperModel} @change=${e => this._saveWhisperModel(e.target.value)}>
-                    <option value="tiny.en" ?selected=${this._whisperModel === 'tiny.en'}>Tiny English (75 MB, fastest)</option>
-                    <option value="base.en" ?selected=${this._whisperModel === 'base.en'}>Base English (142 MB)</option>
-                    <option value="small.en" ?selected=${this._whisperModel === 'small.en'}>Small English (466 MB, most accurate)</option>
-                </select>
-                <div class="form-hint">Audio is transcribed locally; text and screenshots are sent to the API.</div>
+                ${this._renderWhisperSelect()}
+                <div class="form-hint">${this._whisperHint('Audio is transcribed locally; text and screenshots are sent to the API.')}</div>
             </div>
 
             ${this._renderStartButton()} ${this._renderDivider()}

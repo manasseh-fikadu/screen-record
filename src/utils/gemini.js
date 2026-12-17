@@ -16,6 +16,10 @@ function getLocalAi() {
 
 const ALLOWED_WHISPER_MODELS = new Set(['tiny.en', 'base.en', 'small.en', 'Xenova/whisper-tiny', 'Xenova/whisper-base', 'Xenova/whisper-small']);
 
+function isAllowedWhisperModel(whisperModel) {
+    return ALLOWED_WHISPER_MODELS.has(whisperModel) || require('./native-ai-runtime').isWhisperModelFile(whisperModel);
+}
+
 let _openaiCompat = null;
 function getOpenAICompat() {
     if (!_openaiCompat) _openaiCompat = require('./openaicompat');
@@ -1164,12 +1168,36 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         return result;
     });
 
+    ipcMain.handle('whisper:list-local-models', async () => {
+        try {
+            return require('./native-ai-runtime').findLocalWhisperModels();
+        } catch (error) {
+            console.error('Could not list local Whisper models:', error);
+            return [];
+        }
+    });
+
+    ipcMain.handle('whisper:choose-model-file', async event => {
+        const { dialog } = require('electron');
+        const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+            title: 'Choose a Whisper model',
+            properties: ['openFile', 'showHiddenFiles'],
+            filters: [{ name: 'whisper.cpp model', extensions: ['bin'] }],
+        });
+        if (result.canceled || !result.filePaths.length) return { cancelled: true };
+        const filePath = result.filePaths[0];
+        if (!require('./native-ai-runtime').isWhisperModelFile(filePath)) {
+            return { error: 'That file is not a whisper.cpp model (ggml .bin).' };
+        }
+        return { path: filePath };
+    });
+
     ipcMain.handle('initialize-subscription', async (event, provider, model, whisperModel, profile, customPrompt) => {
         if (
             typeof provider !== 'string' ||
             typeof model !== 'string' ||
             model.length > 100 ||
-            !ALLOWED_WHISPER_MODELS.has(whisperModel) ||
+            !isAllowedWhisperModel(whisperModel) ||
             typeof profile !== 'string' ||
             profile.length > 40 ||
             typeof customPrompt !== 'string' ||
@@ -1199,7 +1227,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         if (
             !compat.normalizeBaseUrl(baseUrl) ||
             !compat.isValidModel(model) ||
-            !ALLOWED_WHISPER_MODELS.has(whisperModel) ||
+            !isAllowedWhisperModel(whisperModel) ||
             typeof profile !== 'string' ||
             profile.length > 40 ||
             typeof customPrompt !== 'string' ||

@@ -333,13 +333,23 @@ function attachProcessLogging(childProcess, name) {
     });
 }
 
+const runningServers = new Set();
+process.on('exit', () => {
+    for (const childProcess of runningServers) childProcess.kill();
+});
+
 function startNativeServer({ executablePath, arguments: serverArguments, name, environment = {} }) {
     const childProcess = spawn(executablePath, serverArguments, {
         env: { ...process.env, ...environment },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        // Own process group: Ctrl+C in the terminal reaches only the app, which then stops the server once.
+        // Two interrupts made whisper-server abort in ggml-metal during shutdown.
+        detached: process.platform !== 'win32',
     });
 
+    runningServers.add(childProcess);
+    childProcess.on('exit', () => runningServers.delete(childProcess));
     attachProcessLogging(childProcess, name);
     childProcess.on('error', error => {
         childProcess.spawnError = error;

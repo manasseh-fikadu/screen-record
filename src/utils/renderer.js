@@ -602,10 +602,10 @@ async function captureScreenshot(imageQuality = 'medium', isManual = false) {
     );
 }
 
-const MANUAL_SCREENSHOT_PROMPT = `Help me on this page, give me the answer no bs, complete answer.
-So if its a code question, give me the approach in few bullet points, then the entire code. Also if theres anything else i need to know, tell me.
-If its a question about the website, give me the answer no bs, complete answer.
-If its a mcq question, give me the answer no bs, complete answer.`;
+const MANUAL_SCREENSHOT_PROMPT = `Help me with what is on this screen.
+If it's a coding or algorithm problem, answer the way I would work it out live in an interview, not with the final answer up front: restate it and ask a clarifying question, trace a small example by hand, give the brute force and its complexity, find the improvement from the example, then the full code in the language on screen and a quick dry run. Keep each step short and easy to say out loud.
+If it's a question about the website, give me the answer, no fluff, complete answer.
+If it's a multiple choice question, give me the answer, no fluff, complete answer.`;
 
 async function captureManualScreenshot(imageQuality = null) {
     console.log('Manual screenshot triggered');
